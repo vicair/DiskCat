@@ -46,6 +46,7 @@ public partial class MainWindow : Window
     private List<QuarantineRow> _visibleQuarantineRows = [];
     private CancellationTokenSource? _quarantineCts;
     private int _activeTransactions;
+    private string? _activeTransactionName;
     private bool _isQuarantineBusy;
 
     private static readonly (string Title, string Subtitle)[] PageHeaders =
@@ -99,10 +100,37 @@ public partial class MainWindow : Window
         Closing += MainWindow_Closing;
     }
 
-    private IDisposable BeginTransaction()
+    private bool EnsureNoActiveTransaction(string operationName)
     {
-        Interlocked.Increment(ref _activeTransactions);
-        return new TransactionScope(this);
+        if (Volatile.Read(ref _activeTransactions) == 0)
+            return true;
+
+        ShowActiveTransactionBlockedMessage(operationName);
+        return false;
+    }
+
+    private bool TryBeginExclusiveTransaction(string operationName, out IDisposable? scope)
+    {
+        if (Interlocked.CompareExchange(ref _activeTransactions, 1, 0) != 0)
+        {
+            ShowActiveTransactionBlockedMessage(operationName);
+            scope = null;
+            return false;
+        }
+
+        Volatile.Write(ref _activeTransactionName, operationName);
+        scope = new TransactionScope(this);
+        return true;
+    }
+
+    private void ShowActiveTransactionBlockedMessage(string requestedOperation)
+    {
+        var current = Volatile.Read(ref _activeTransactionName) ?? "另一项文件安全事务";
+        MessageBox.Show(
+            $"当前正在执行「{current}」，请等待其完成或先点击「停止」后，再执行「{requestedOperation}」。\n\n为确保隔离区清单与文件搬迁状态严格一致，同一时间仅允许执行一项清理、搬家或隔离区写操作。",
+            "已有安全事务进行中",
+            MessageBoxButton.OK,
+            MessageBoxImage.Information);
     }
 
     private sealed class TransactionScope(MainWindow owner) : IDisposable
@@ -111,7 +139,10 @@ public partial class MainWindow : Window
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) == 0)
-                Interlocked.Decrement(ref owner._activeTransactions);
+            {
+                Volatile.Write(ref owner._activeTransactionName, null);
+                Interlocked.Exchange(ref owner._activeTransactions, 0);
+            }
         }
     }
 
@@ -650,6 +681,8 @@ public partial class MainWindow : Window
 
     private async void QuarantineSingleScanNode(ScanNode node)
     {
+        if (!EnsureNoActiveTransaction("空间占用单条移入隔离区")) return;
+
         var confirm = MessageBox.Show(
             $"确定将以下项目移入「专属隔离区」？\n\n{node.FullPath}\n大小：{FormatHelper.FormatBytes(node.SizeBytes)}\n\n移入后不会立即彻底删除，你随时可以在隔离区一键还原。",
             "移入隔离区确认",
@@ -657,12 +690,21 @@ public partial class MainWindow : Window
             MessageBoxImage.Question);
         if (confirm != MessageBoxResult.Yes) return;
 
+        if (!TryBeginExclusiveTransaction("空间占用单条移入隔离区", out var txScope)) return;
+
         QuarantineEntry? entry;
         string? err = null;
-        using (BeginTransaction())
+        try
         {
-            entry = await Task.Run(() =>
-                _quarantineService.MoveToQuarantine(node.FullPath, "SpaceAnalyzer", "从空间占用分析手动移入", out err));
+            using (txScope)
+            {
+                entry = await Task.Run(() =>
+                    _quarantineService.MoveToQuarantine(node.FullPath, "SpaceAnalyzer", "从空间占用分析手动移入", out err));
+            }
+        }
+        finally
+        {
+            txScope?.Dispose();
         }
 
         if (entry is null)
@@ -915,6 +957,7 @@ public partial class MainWindow : Window
     private async void QuarantineRestore_Click(object sender, RoutedEventArgs e)
     {
         if (_isQuarantineBusy) return;
+        if (!EnsureNoActiveTransaction("隔离区还原")) return;
 
         var selected = _visibleQuarantineRows.Where(r => r.IsSelected).ToList();
         if (selected.Count == 0)
@@ -930,14 +973,16 @@ public partial class MainWindow : Window
             "隔离区还原确认", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
             return;
 
+        if (!TryBeginExclusiveTransaction("隔离区还原", out var txScope)) return;
+
         _isQuarantineBusy = true;
-        BeginQuarantineBatchUi();
-        var progress = new Progress<string>(msg => QuarantineHeaderInfo.Text = msg);
         try
         {
+            BeginQuarantineBatchUi();
+            var progress = new Progress<string>(msg => QuarantineHeaderInfo.Text = msg);
             var ids = selected.Select(r => r.Entry.Id).ToList();
             OperationSummary summary;
-            using (BeginTransaction())
+            using (txScope)
             {
                 summary = await Task.Run(() => _quarantineService.RestoreEntries(ids, progress, _quarantineCts!.Token));
             }
@@ -948,6 +993,7 @@ public partial class MainWindow : Window
         }
         finally
         {
+            txScope?.Dispose();
             EndQuarantineBatchUi();
         }
     }
@@ -955,6 +1001,7 @@ public partial class MainWindow : Window
     private async void QuarantinePurgeExpired_Click(object sender, RoutedEventArgs e)
     {
         if (_isQuarantineBusy) return;
+        if (!EnsureNoActiveTransaction("清空过期隔离条目")) return;
 
         var expired = _allQuarantineRows.Where(r => r.IsExpired).ToList();
         if (expired.Count == 0)
@@ -968,13 +1015,15 @@ public partial class MainWindow : Window
             "彻底清空确认", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
             return;
 
+        if (!TryBeginExclusiveTransaction("清空过期隔离条目", out var txScope)) return;
+
         _isQuarantineBusy = true;
-        BeginQuarantineBatchUi();
-        var progress = new Progress<string>(msg => QuarantineHeaderInfo.Text = msg);
         try
         {
+            BeginQuarantineBatchUi();
+            var progress = new Progress<string>(msg => QuarantineHeaderInfo.Text = msg);
             OperationSummary summary;
-            using (BeginTransaction())
+            using (txScope)
             {
                 summary = await Task.Run(() => _quarantineService.PurgeExpiredEntries(progress, _quarantineCts!.Token));
             }
@@ -985,6 +1034,7 @@ public partial class MainWindow : Window
         }
         finally
         {
+            txScope?.Dispose();
             EndQuarantineBatchUi();
         }
     }
@@ -992,6 +1042,7 @@ public partial class MainWindow : Window
     private async void QuarantinePurgeSelected_Click(object sender, RoutedEventArgs e)
     {
         if (_isQuarantineBusy) return;
+        if (!EnsureNoActiveTransaction("彻底删除选中隔离条目")) return;
 
         var selected = _visibleQuarantineRows.Where(r => r.IsSelected).ToList();
         if (selected.Count == 0)
@@ -1006,14 +1057,16 @@ public partial class MainWindow : Window
             "永久删除确认", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
             return;
 
+        if (!TryBeginExclusiveTransaction("彻底删除选中隔离条目", out var txScope)) return;
+
         _isQuarantineBusy = true;
-        BeginQuarantineBatchUi();
-        var progress = new Progress<string>(msg => QuarantineHeaderInfo.Text = msg);
         try
         {
+            BeginQuarantineBatchUi();
+            var progress = new Progress<string>(msg => QuarantineHeaderInfo.Text = msg);
             var ids = selected.Select(x => x.Entry.Id).ToList();
             OperationSummary summary;
-            using (BeginTransaction())
+            using (txScope)
             {
                 summary = await Task.Run(() => _quarantineService.PurgeEntries(ids, progress, _quarantineCts!.Token));
             }
@@ -1024,6 +1077,7 @@ public partial class MainWindow : Window
         }
         finally
         {
+            txScope?.Dispose();
             EndQuarantineBatchUi();
         }
     }
@@ -1031,19 +1085,23 @@ public partial class MainWindow : Window
     private async void QuarantinePurgeAll_Click(object sender, RoutedEventArgs e)
     {
         if (_isQuarantineBusy || _allQuarantineRows.Count == 0) return;
+        if (!EnsureNoActiveTransaction("清空全部隔离区")) return;
+
         long bytes = _allQuarantineRows.Sum(x => x.Entry.SizeBytes);
         if (MessageBox.Show($"确定彻底清空整个隔离区的全部 {_allQuarantineRows.Count} 项文件（将真正释放 {FormatHelper.FormatBytes(bytes)}）？\n\n注意：清空后不可恢复！",
             "清空全部隔离区", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
             return;
 
+        if (!TryBeginExclusiveTransaction("清空全部隔离区", out var txScope)) return;
+
         _isQuarantineBusy = true;
-        BeginQuarantineBatchUi();
-        var progress = new Progress<string>(msg => QuarantineHeaderInfo.Text = msg);
         try
         {
+            BeginQuarantineBatchUi();
+            var progress = new Progress<string>(msg => QuarantineHeaderInfo.Text = msg);
             var ids = _allQuarantineRows.Select(x => x.Entry.Id).ToList();
             OperationSummary summary;
-            using (BeginTransaction())
+            using (txScope)
             {
                 summary = await Task.Run(() => _quarantineService.PurgeEntries(ids, progress, _quarantineCts!.Token));
             }
@@ -1054,6 +1112,7 @@ public partial class MainWindow : Window
         }
         finally
         {
+            txScope?.Dispose();
             EndQuarantineBatchUi();
         }
     }

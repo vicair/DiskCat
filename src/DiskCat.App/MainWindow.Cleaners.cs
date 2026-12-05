@@ -126,6 +126,7 @@ public partial class MainWindow
     private async void JunkClean_Click(object sender, RoutedEventArgs e)
     {
         if (_isJunkBusy) return;
+        if (!EnsureNoActiveTransaction("常见垃圾清理")) return;
 
         var chosen = _junkRows.Where(r => r.IsSelected && r.Match.TotalBytes > 0).Select(r => r.Match).ToList();
         if (chosen.Count == 0)
@@ -139,21 +140,23 @@ public partial class MainWindow
             "移入隔离区确认", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
             return;
 
-        _isJunkBusy = true;
-        _junkCts?.Dispose();
-        _junkCts = new CancellationTokenSource();
-        JunkScanBtn.IsEnabled = false;
-        JunkCleanBtn.IsEnabled = false;
-        JunkCancelBtn.Content = "⏹ 停止";
-        JunkCancelBtn.IsEnabled = true;
-        JunkCancelBtn.Visibility = Visibility.Visible;
-        JunkProgressBar.Visibility = Visibility.Visible;
-        var progress = new Progress<string>(msg => JunkStatusText.Text = msg);
+        if (!TryBeginExclusiveTransaction("常见垃圾清理", out var txScope)) return;
 
+        _isJunkBusy = true;
         try
         {
+            _junkCts?.Dispose();
+            _junkCts = new CancellationTokenSource();
+            JunkScanBtn.IsEnabled = false;
+            JunkCleanBtn.IsEnabled = false;
+            JunkCancelBtn.Content = "⏹ 停止";
+            JunkCancelBtn.IsEnabled = true;
+            JunkCancelBtn.Visibility = Visibility.Visible;
+            JunkProgressBar.Visibility = Visibility.Visible;
+            var progress = new Progress<string>(msg => JunkStatusText.Text = msg);
+
             OperationSummary summary;
-            using (BeginTransaction())
+            using (txScope)
             {
                 summary = await _ruleCleanerService.CleanSelectedRulesAsync(chosen, progress, _junkCts.Token);
             }
@@ -166,6 +169,7 @@ public partial class MainWindow
         }
         finally
         {
+            txScope?.Dispose();
             _isJunkBusy = false;
             _junkCts?.Dispose();
             _junkCts = null;
@@ -250,6 +254,7 @@ public partial class MainWindow
     private async void DevAiClean_Click(object sender, RoutedEventArgs e)
     {
         if (_isDevAiBusy) return;
+        if (!EnsureNoActiveTransaction("开发与 AI 缓存清理")) return;
 
         var chosen = _devAiRows.Where(r => r.IsSelected && r.Match.TotalBytes > 0).Select(r => r.Match).ToList();
         if (chosen.Count == 0)
@@ -263,21 +268,23 @@ public partial class MainWindow
             "移入隔离区确认", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
             return;
 
-        _isDevAiBusy = true;
-        _devAiCts?.Dispose();
-        _devAiCts = new CancellationTokenSource();
-        DevAiScanBtn.IsEnabled = false;
-        DevAiCleanBtn.IsEnabled = false;
-        DevAiCancelBtn.Content = "⏹ 停止";
-        DevAiCancelBtn.IsEnabled = true;
-        DevAiCancelBtn.Visibility = Visibility.Visible;
-        DevAiProgressBar.Visibility = Visibility.Visible;
-        var progress = new Progress<string>(msg => DevAiStatusText.Text = msg);
+        if (!TryBeginExclusiveTransaction("开发与 AI 缓存清理", out var txScope)) return;
 
+        _isDevAiBusy = true;
         try
         {
+            _devAiCts?.Dispose();
+            _devAiCts = new CancellationTokenSource();
+            DevAiScanBtn.IsEnabled = false;
+            DevAiCleanBtn.IsEnabled = false;
+            DevAiCancelBtn.Content = "⏹ 停止";
+            DevAiCancelBtn.IsEnabled = true;
+            DevAiCancelBtn.Visibility = Visibility.Visible;
+            DevAiProgressBar.Visibility = Visibility.Visible;
+            var progress = new Progress<string>(msg => DevAiStatusText.Text = msg);
+
             OperationSummary summary;
-            using (BeginTransaction())
+            using (txScope)
             {
                 summary = await _ruleCleanerService.CleanSelectedRulesAsync(chosen, progress, _devAiCts.Token);
             }
@@ -290,6 +297,7 @@ public partial class MainWindow
         }
         finally
         {
+            txScope?.Dispose();
             _isDevAiBusy = false;
             _devAiCts?.Dispose();
             _devAiCts = null;

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using DiskCat.Core.Models;
 using DiskCat.Core.Security;
@@ -41,6 +42,12 @@ internal static class Program
             await RunTestAsync("6. SnapshotDiff 轻量快照拍摄与净增长对比测试", () => TestSnapshotDiff(sandboxRoot, snapshots));
             await RunTestAsync("7. DuplicateFinder 三级漏斗精确查重与防误判测试", () => TestDuplicateFinder(sandboxRoot, deduper));
             await RunTestAsync("8. 高速批处理 + 整目录原子换壳 + 中途安全停止一致性测试", () => TestFastBatchSwapAndCancel(sandboxRoot, store, ruleCleaner, quarantine));
+            await RunTestAsync("9. [QA #1] 并发 PurgeEntries / RestoreEntries 与 MoveToQuarantine 清单一致性测试", () => TestConcurrentQuarantineManifestConsistency(sandboxRoot));
+            await RunTestAsync("10. [QA #2] PathGuard 全盘系统目录/聊天Msg无尾斜杠/白名单缓存本体护栏测试", () => TestPathGuardBlindSpots(sandboxRoot));
+            await RunTestAsync("11. [QA #3] JunctionMover 拒绝含嵌套 NTFS Junction 的源目录与目标目录测试", () => TestJunctionMoverRejectsNestedReparsePoints(sandboxRoot, mover));
+            RunTest("12. [QA #4] 跨盘 RestoreEntries 遇 IOException 清理半成品回归测试", () => TestCrossVolumeRestoreCleansPartialOnIoError(sandboxRoot));
+            RunTest("13. [QA #5] BuildWslCompactScript 特殊字符单引号 here-string PowerShell 实测验证", () => TestWslCompactScriptEscaping());
+            RunTest("14. [QA #6] rules.json 损坏备份告警与 audit.ndjson 逐行容错测试", () => TestStorageCorruptFallbackAndAuditLineTolerance(sandboxRoot));
         }
         finally
         {
@@ -596,5 +603,479 @@ internal static class Program
             .Count(e => e.OriginalPath.StartsWith(PathGuard.Normalize(batchDir), StringComparison.OrdinalIgnoreCase));
         Assert(stillInVault == partialRestore.RemainingCount,
             $"Un-restored entries must remain intact in quarantine.json! Expected {partialRestore.RemainingCount}, got {stillInVault}");
+    }
+
+    private static async Task TestConcurrentQuarantineManifestConsistency(string sandbox)
+    {
+        var caseRoot = Path.Combine(sandbox, "qa1_concurrent_manifest");
+        var isolatedStore = new AppDataStore(Path.Combine(caseRoot, "_appdata"));
+        var q = new QuarantineService(isolatedStore);
+
+        var purgeSrcDir = Path.Combine(caseRoot, "to_purge");
+        var addSrcDir = Path.Combine(caseRoot, "concurrent_add");
+        var restoreSrcDir = Path.Combine(caseRoot, "to_restore");
+        var addDuringRestoreDir = Path.Combine(caseRoot, "concurrent_add_restore");
+        Directory.CreateDirectory(purgeSrcDir);
+        Directory.CreateDirectory(addSrcDir);
+        Directory.CreateDirectory(restoreSrcDir);
+        Directory.CreateDirectory(addDuringRestoreDir);
+
+        // Seed 25 items to purge
+        var toPurgeEntries = new List<QuarantineEntry>();
+        for (int i = 0; i < 25; i++)
+        {
+            var f = Path.Combine(purgeSrcDir, $"purge_{i:D2}.tmp");
+            File.WriteAllBytes(f, new byte[1024]);
+            var entry = q.MoveToQuarantine(f, "QA1", "seed-purge", out var err);
+            Assert(entry is not null, $"Seed MoveToQuarantine failed: {err}");
+            toPurgeEntries.Add(entry!);
+        }
+
+        // Prepare 25 new files to quarantine concurrently while PurgeEntries is running
+        var addFiles = new List<string>();
+        for (int i = 0; i < 25; i++)
+        {
+            var f = Path.Combine(addSrcDir, $"add_{i:D2}.tmp");
+            File.WriteAllBytes(f, new byte[768]);
+            addFiles.Add(f);
+        }
+
+        using var purgeStarted = new ManualResetEventSlim(false);
+        using var concurrentAddsDone = new ManualResetEventSlim(false);
+        int purgeCallbacks = 0;
+
+        var purgeTask = Task.Run(() =>
+        {
+            var prog = new SyncProgress(_ =>
+            {
+                if (Interlocked.Increment(ref purgeCallbacks) == 1)
+                {
+                    purgeStarted.Set();
+                    // Hold PurgeEntries mid-flight until concurrent adds have flushed to quarantine.json!
+                    concurrentAddsDone.Wait(TimeSpan.FromSeconds(10));
+                }
+            });
+            return q.PurgeEntries(toPurgeEntries.Select(e => e.Id), prog);
+        });
+
+        var addTask = Task.Run(() =>
+        {
+            Assert(purgeStarted.Wait(TimeSpan.FromSeconds(5)), "PurgeEntries did not enter progress loop in time");
+            var addedIds = new List<string>();
+            for (int i = 0; i < addFiles.Count; i++)
+            {
+                var e = q.MoveToQuarantine(addFiles[i], "QA1", "concurrent-add", out var err);
+                Assert(e is not null, $"Concurrent MoveToQuarantine failed for item {i}: {err}");
+                addedIds.Add(e!.Id);
+            }
+            concurrentAddsDone.Set();
+            return addedIds;
+        });
+
+        await Task.WhenAll(purgeTask, addTask);
+        Assert(purgeTask.Result.SucceededCount == 25 && purgeTask.Result.SkippedCount == 0,
+            $"PurgeEntries failed: Succeeded={purgeTask.Result.SucceededCount}, Skipped={purgeTask.Result.SkippedCount}");
+
+        var afterPurgeManifest = q.GetAllEntries();
+        var addedIdSet = new HashSet<string>(addTask.Result, StringComparer.OrdinalIgnoreCase);
+        Assert(afterPurgeManifest.Count == 25,
+            $"Concurrent Purge+Move dropped or leaked manifest entries! Expected 25, got {afterPurgeManifest.Count}");
+        foreach (var entry in afterPurgeManifest)
+        {
+            Assert(addedIdSet.Contains(entry.Id), $"Unexpected manifest entry left over: {entry.Id}");
+            Assert(File.Exists(entry.QuarantinePath), $"Manifest entry missing on disk: {entry.QuarantinePath}");
+        }
+        foreach (var purged in toPurgeEntries)
+        {
+            Assert(!File.Exists(purged.QuarantinePath), $"Purged file still exists on disk: {purged.QuarantinePath}");
+        }
+
+        // Also verify concurrent RestoreEntries + MoveBatchToQuarantine preserves 100% manifest consistency
+        var toRestoreEntries = new List<QuarantineEntry>();
+        for (int i = 0; i < 10; i++)
+        {
+            var f = Path.Combine(restoreSrcDir, $"restore_{i:D2}.tmp");
+            File.WriteAllBytes(f, new byte[512]);
+            var e = q.MoveToQuarantine(f, "QA1", "seed-restore", out var err);
+            Assert(e is not null, $"Seed restore entry failed: {err}");
+            toRestoreEntries.Add(e!);
+        }
+        var batchFiles = new List<string>();
+        for (int i = 0; i < 10; i++)
+        {
+            var f = Path.Combine(addDuringRestoreDir, $"batch_{i:D2}.tmp");
+            File.WriteAllBytes(f, new byte[512]);
+            batchFiles.Add(f);
+        }
+
+        using var restoreStarted = new ManualResetEventSlim(false);
+        using var batchAddsDone = new ManualResetEventSlim(false);
+        int restoreCallbacks = 0;
+
+        var restoreTask = Task.Run(() =>
+        {
+            var prog = new SyncProgress(_ =>
+            {
+                if (Interlocked.Increment(ref restoreCallbacks) == 1)
+                {
+                    restoreStarted.Set();
+                    batchAddsDone.Wait(TimeSpan.FromSeconds(10));
+                }
+            });
+            return q.RestoreEntries(toRestoreEntries.Select(e => e.Id), prog);
+        });
+
+        var batchAddTask = Task.Run(() =>
+        {
+            Assert(restoreStarted.Wait(TimeSpan.FromSeconds(5)), "RestoreEntries did not enter progress loop in time");
+            var res = q.MoveBatchToQuarantine(batchFiles, "QA1", "concurrent-batch-add");
+            batchAddsDone.Set();
+            return res;
+        });
+
+        await Task.WhenAll(restoreTask, batchAddTask);
+        Assert(restoreTask.Result.SucceededCount == 10 && batchAddTask.Result.SucceededCount == 10,
+            $"Concurrent Restore+BatchMove mismatch: Restored={restoreTask.Result.SucceededCount}, Added={batchAddTask.Result.SucceededCount}");
+
+        var finalManifest = q.GetAllEntries();
+        Assert(finalManifest.Count == 35,
+            $"Expected 35 manifest entries (25 previous + 10 batch added), got {finalManifest.Count}");
+        foreach (var entry in finalManifest)
+            Assert(File.Exists(entry.QuarantinePath), $"Final manifest entry missing on disk: {entry.QuarantinePath}");
+    }
+
+    private static async Task TestPathGuardBlindSpots(string sandbox)
+    {
+        var caseRoot = Path.Combine(sandbox, "qa2_pathguard");
+        var isolatedStore = new AppDataStore(Path.Combine(caseRoot, "_appdata"));
+        var q = new QuarantineService(isolatedStore);
+        var cleaner = new RuleCleanerService(isolatedStore, q);
+
+        // 1) Volume-root OS folders blocked on ANY drive letter (not just C:\)
+        Assert(PathGuard.IsHardProtected(@"D:\$Recycle.Bin", out _), @"D:\$Recycle.Bin must be hard-protected");
+        Assert(PathGuard.IsHardProtected(@"D:\$Recycle.Bin\S-1-5-21\file.tmp", out _), @"Subpaths under D:\$Recycle.Bin must be hard-protected");
+        Assert(PathGuard.IsHardProtected(@"D:\System Volume Information", out _), @"D:\System Volume Information must be hard-protected");
+        Assert(PathGuard.IsHardProtected(@"E:\Recovery\WindowsRE", out _), @"E:\Recovery must be hard-protected");
+
+        // Dynamic Users root derived from UserProfile
+        var derivedUsersRoot = Path.GetDirectoryName(PathGuard.Normalize(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)));
+        if (!string.IsNullOrEmpty(derivedUsersRoot))
+            Assert(PathGuard.IsHardProtected(derivedUsersRoot, out _), $"Derived Users root must be hard-protected: {derivedUsersRoot}");
+
+        // 2) Chat Msg directory WITHOUT trailing backslash
+        Assert(PathGuard.IsProtectedChatData(@"C:\Users\me\Documents\WeChat Files\wxid_1\Msg"),
+            "WeChat \\Msg path without trailing backslash MUST be protected");
+        Assert(PathGuard.IsProtectedChatData(@"C:\Users\me\Documents\WeChat Files\wxid_1\Msg\"),
+            "WeChat \\Msg\\ path with trailing backslash MUST be protected");
+        Assert(!PathGuard.IsProtectedChatData(@"C:\Users\me\Documents\WeChat Files\wxid_1\CacheMsg"),
+            "Unrelated folder ending in CacheMsg should not be falsely matched as \\Msg");
+
+        // 3) Allowed cache roots (C:\Windows\Temp and %TEMP%) themselves blocked from MoveToQuarantine,
+        //    while RuleCleaner still scans %TEMP% and cleans children inside it!
+        var winTemp = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Temp");
+        var userTemp = PathGuard.Normalize(Path.GetTempPath());
+        Assert(PathGuard.IsProtectedCacheRootSelf(winTemp, out _), "C:\\Windows\\Temp self must be flagged as protected cache root");
+        Assert(PathGuard.IsProtectedCacheRootSelf(userTemp, out _), "%TEMP% self must be flagged as protected cache root");
+        Assert(!PathGuard.IsProtectedCacheRootSelf(Path.Combine(userTemp, "child.tmp"), out _), "Child of %TEMP% must be cleanable");
+
+        var winTempMove = q.MoveToQuarantine(winTemp, "QA2", "attempt-move-wintemp-root", out var winTempErr);
+        Assert(winTempMove is null && !string.IsNullOrWhiteSpace(winTempErr) && winTempErr.Contains("安全护栏", StringComparison.Ordinal),
+            $"MoveToQuarantine must reject C:\\Windows\\Temp root, got err={winTempErr}");
+
+        var userTempMove = q.MoveToQuarantine(userTemp, "QA2", "attempt-move-usertemp-root", out var userTempErr);
+        Assert(userTempMove is null && !string.IsNullOrWhiteSpace(userTempErr) && userTempErr.Contains("安全护栏", StringComparison.Ordinal),
+            $"MoveToQuarantine must reject %TEMP% root, got err={userTempErr}");
+
+        // Create dedicated test file & subdir inside %TEMP% (never touching any real user %TEMP% files)
+        var tag = Guid.NewGuid().ToString("N")[..8];
+        var tempTestFile = Path.Combine(userTemp, $"diskcat_qa2_{tag}.tmp");
+        var tempTestSubDir = Path.Combine(userTemp, $"diskcat_qa2_dir_{tag}");
+        var tempNestedFile = Path.Combine(tempTestSubDir, "nested.cache");
+        try
+        {
+            Directory.CreateDirectory(tempTestSubDir);
+            File.WriteAllBytes(tempTestFile, new byte[2048]);
+            File.WriteAllBytes(tempNestedFile, new byte[1024]);
+
+            // 3a) Verify RuleCleaner can still SCAN the %TEMP% root rule itself (read-only!)
+            isolatedStore.SaveRules(
+            [
+                new CleanupRule
+                {
+                    Id = "qa2-scan-temp-root",
+                    Name = "只读扫描 %TEMP% 根目录规则",
+                    Group = "测试",
+                    Category = RuleCategory.SystemJunk,
+                    Risk = RiskLevel.Safe,
+                    PathPatterns = [@"%TEMP%"],
+                    CleanContentsOnly = true,
+                    DefaultSelected = true,
+                    Enabled = true
+                }
+            ]);
+            var tempRootMatches = await cleaner.ScanRulesAsync([RuleCategory.SystemJunk]);
+            Assert(tempRootMatches.Count == 1 &&
+                   tempRootMatches[0].MatchedPaths.Any(p => string.Equals(PathGuard.Normalize(p), userTemp, StringComparison.OrdinalIgnoreCase)) &&
+                   tempRootMatches[0].TotalBytes >= 3072,
+                $"RuleCleaner failed to scan %TEMP% rule: Matched={tempRootMatches.FirstOrDefault()?.MatchedPaths.Count}, Bytes={tempRootMatches.FirstOrDefault()?.TotalBytes}");
+
+            // 3b) Verify RuleCleaner can CLEAN child items inside %TEMP% without disturbing %TEMP% itself
+            isolatedStore.SaveRules(
+            [
+                new CleanupRule
+                {
+                    Id = "qa2-clean-temp-children",
+                    Name = "清理 %TEMP% 专属测试子项",
+                    Group = "测试",
+                    Category = RuleCategory.SystemJunk,
+                    Risk = RiskLevel.Safe,
+                    PathPatterns = [tempTestFile, tempTestSubDir],
+                    CleanContentsOnly = true,
+                    DefaultSelected = true,
+                    Enabled = true
+                }
+            ]);
+            var childMatches = await cleaner.ScanRulesAsync([RuleCategory.SystemJunk]);
+            Assert(childMatches.Count == 1 && childMatches[0].TotalBytes == 3072,
+                $"Expected 3072 bytes for %TEMP% test children, got {childMatches.FirstOrDefault()?.TotalBytes}");
+
+            var cleanRes = await cleaner.CleanSelectedRulesAsync(childMatches);
+            Assert(cleanRes.SucceededCount >= 2 && cleanRes.SkippedCount == 0,
+                $"RuleCleaner should clean children under %TEMP%, got Succeeded={cleanRes.SucceededCount}, Skipped={cleanRes.SkippedCount}");
+            Assert(Directory.Exists(userTemp), "%TEMP% root directory MUST remain intact!");
+            Assert(!File.Exists(tempTestFile), "Test file under %TEMP% should be quarantined");
+            Assert(Directory.Exists(tempTestSubDir) && !File.Exists(tempNestedFile),
+                "CleanContentsOnly test subdir under %TEMP% should be emptied while keeping folder");
+        }
+        finally
+        {
+            // Clean up any test entries created in %TEMP% and its quarantine vault
+            var allEntries = q.GetAllEntries();
+            if (allEntries.Count > 0)
+                q.PurgeEntries(allEntries.Select(e => e.Id));
+            try { if (File.Exists(tempTestFile)) File.Delete(tempTestFile); } catch { }
+            try { if (Directory.Exists(tempTestSubDir)) QuarantineService.SafeDeleteDirectoryNoFollow(tempTestSubDir); } catch { }
+        }
+    }
+
+    private static async Task TestJunctionMoverRejectsNestedReparsePoints(string sandbox, JunctionMoverService mover)
+    {
+        var caseRoot = Path.Combine(sandbox, "qa3_nested_junction");
+        var srcDir = Path.Combine(caseRoot, "src", "AppWithNestedLink");
+        var nestedSub = Path.Combine(srcDir, "plugins");
+        var externalTarget = Path.Combine(caseRoot, "external_shared");
+        var dstParent = Path.Combine(caseRoot, "dst");
+        Directory.CreateDirectory(nestedSub);
+        Directory.CreateDirectory(externalTarget);
+        Directory.CreateDirectory(dstParent);
+
+        var keepFile = Path.Combine(srcDir, "app.dat");
+        var extFile = Path.Combine(externalTarget, "shared_lib.bin");
+        File.WriteAllText(keepFile, "important-app-data");
+        File.WriteAllText(extFile, "important-external-data");
+
+        var nestedJunction = Path.Combine(nestedSub, "linked_plugin");
+        Win32Native.CreateJunction(nestedJunction, externalTarget);
+
+        try
+        {
+            // 1) MoveWithJunctionAsync MUST abort at Step 1 when source contains a nested junction
+            bool blockedMove = false;
+            string? moveErr = null;
+            try
+            {
+                await mover.MoveWithJunctionAsync(srcDir, dstParent);
+            }
+            catch (InvalidOperationException ex)
+            {
+                blockedMove = true;
+                moveErr = ex.Message;
+            }
+            Assert(blockedMove, "MoveWithJunctionAsync MUST throw InvalidOperationException for nested NTFS Junction");
+            Assert(moveErr is not null && moveErr.Contains("linked_plugin", StringComparison.OrdinalIgnoreCase),
+                $"Error message must identify the offending nested link path, got: {moveErr}");
+            Assert(!Win32Native.IsReparsePoint(srcDir) && Directory.Exists(srcDir),
+                "Source directory must remain completely untouched after Step 1 abort");
+            Assert(File.ReadAllText(keepFile) == "important-app-data" && File.ReadAllText(extFile) == "important-external-data",
+                "Source and external files must remain intact");
+            Assert(!Directory.Exists(Path.Combine(dstParent, "AppWithNestedLink")),
+                "No target copy directory should be created when Step 1 preflight fails");
+
+            // Remove nested link, complete a clean move, then plant a nested link inside TargetPath and verify MoveBackAsync also blocks it
+            Win32Native.DeleteJunctionStubOnly(nestedJunction);
+            var moved = await mover.MoveWithJunctionAsync(srcDir, dstParent);
+            Assert(Win32Native.IsReparsePoint(srcDir), "Clean move should succeed once nested link is removed");
+
+            var targetNestedLink = Path.Combine(moved.TargetPath, "plugins", "runtime_link");
+            Win32Native.CreateJunction(targetNestedLink, externalTarget);
+            try
+            {
+                bool blockedMoveBack = false;
+                string? backErr = null;
+                try
+                {
+                    await mover.MoveBackAsync(moved.Id);
+                }
+                catch (InvalidOperationException ex)
+                {
+                    blockedMoveBack = true;
+                    backErr = ex.Message;
+                }
+                Assert(blockedMoveBack, "MoveBackAsync MUST throw InvalidOperationException when TargetPath contains nested Junction");
+                Assert(backErr is not null && backErr.Contains("runtime_link", StringComparison.OrdinalIgnoreCase),
+                    $"MoveBack error must identify offending nested link, got: {backErr}");
+                Assert(Win32Native.IsReparsePoint(srcDir), "Original junction must stay intact when MoveBack aborts at Step 1");
+            }
+            finally
+            {
+                if (Win32Native.IsReparsePoint(targetNestedLink))
+                    Win32Native.DeleteJunctionStubOnly(targetNestedLink);
+            }
+
+            // Finish clean MoveBack so sandbox tears down cleanly
+            await mover.MoveBackAsync(moved.Id);
+            Assert(!Win32Native.IsReparsePoint(srcDir) && File.ReadAllText(keepFile) == "important-app-data",
+                "Clean MoveBack after removing nested link should succeed");
+        }
+        finally
+        {
+            if (Win32Native.IsReparsePoint(nestedJunction))
+                Win32Native.DeleteJunctionStubOnly(nestedJunction);
+        }
+    }
+
+    private static void TestCrossVolumeRestoreCleansPartialOnIoError(string sandbox)
+    {
+        var caseRoot = Path.Combine(sandbox, "qa4_cross_restore_cleanup");
+        var isolatedStore = new AppDataStore(Path.Combine(caseRoot, "_appdata"));
+        var q = new QuarantineService(isolatedStore);
+
+        var workDir = Path.Combine(caseRoot, "work");
+        var origDir = Path.Combine(workDir, "multi_file_folder");
+        Directory.CreateDirectory(origDir);
+
+        var fileA = Path.Combine(origDir, "01_first_ok.bin");
+        var fileB = Path.Combine(origDir, "02_second_locked.bin");
+        File.WriteAllBytes(fileA, new byte[4096]);
+        File.WriteAllBytes(fileB, new byte[4096]);
+
+        var entry = q.MoveToQuarantine(origDir, "QA4", "cross-vol-restore-test", out var err);
+        Assert(entry is not null, $"MoveToQuarantine failed: {err}");
+        Assert(!Directory.Exists(origDir), "Source dir should be moved into vault");
+
+        // Hold an exclusive lock on the second file inside the vault so cross-volume CopyDirectorySafe
+        // copies 01_first_ok.bin into origDir, then throws IOException on 02_second_locked.bin!
+        var vaultLockedFile = Path.Combine(entry!.QuarantinePath, "02_second_locked.bin");
+        using (var _ = new FileStream(vaultLockedFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var failSummary = q.RestoreEntriesCore([entry.Id], forceCrossVolume: true);
+            Assert(failSummary.SucceededCount == 0 && failSummary.SkippedCount == 1 && !failSummary.WasCancelled,
+                $"Expected failed cross-volume restore, got Succeeded={failSummary.SucceededCount}, Skipped={failSummary.SkippedCount}");
+        }
+
+        // Verify ZERO partial files or empty directory remain at target path!
+        Assert(!Directory.Exists(origDir) && !File.Exists(fileA),
+            $"Partial cross-volume restore target was NOT cleaned up on IOException: {origDir}");
+        Assert(q.GetAllEntries().Any(e => e.Id == entry.Id),
+            "Failed restore entry must remain in quarantine manifest");
+
+        // After unlocking, cross-volume restore must succeed cleanly
+        var okSummary = q.RestoreEntriesCore([entry.Id], forceCrossVolume: true);
+        Assert(okSummary.SucceededCount == 1 && File.Exists(fileA) && File.Exists(fileB),
+            "Unlocked cross-volume restore should succeed with all files intact");
+    }
+
+    private static void TestWslCompactScriptEscaping()
+    {
+        var trickyPath = @"C:\Users\O'Brien\$env_test\AppData\Local\Docker\wsl\data\ext4.vhdx";
+        var script = RuleCleanerService.BuildWslCompactScript(trickyPath);
+
+        Assert(script.Contains("@'\r\n", StringComparison.Ordinal) || script.Contains("@'\n", StringComparison.Ordinal),
+            "Script must use single-quoted PowerShell here-string @'");
+        Assert(script.Contains("'@ | diskpart", StringComparison.Ordinal),
+            "Script must close single-quoted here-string with '@ | diskpart");
+        Assert(!script.Contains("@\"", StringComparison.Ordinal),
+            "Script must NOT use double-quoted here-string @\"");
+        Assert(script.Contains($"select vdisk file=\"{trickyPath}\"", StringComparison.Ordinal),
+            "Path inside single-quoted here-string must preserve literal ' and $ without doubling quotes");
+
+        // Extract the exact @' ... '@ here-string and evaluate it with real powershell.exe
+        int start = script.IndexOf("@'", StringComparison.Ordinal);
+        int end = script.IndexOf("'@", start + 2, StringComparison.Ordinal);
+        Assert(start >= 0 && end > start, "Could not locate @'...'@ block in generated script");
+        var hereStringExpr = script.Substring(start, (end + 2) - start);
+        var psCommand = $"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\r\n$out = {hereStringExpr}\r\nWrite-Output $out";
+        var encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(psCommand));
+
+        using var proc = Process.Start(new ProcessStartInfo
+        {
+            FileName = "powershell.exe",
+            Arguments = $"-NoProfile -NonInteractive -EncodedCommand {encoded}",
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            StandardOutputEncoding = Encoding.UTF8
+        });
+        Assert(proc is not null, "Failed to start powershell.exe for here-string verification");
+        var stdout = proc!.StandardOutput.ReadToEnd();
+        var stderr = proc.StandardError.ReadToEnd();
+        Assert(proc.WaitForExit(15_000) && proc.ExitCode == 0,
+            $"powershell.exe failed evaluating generated here-string (exit={proc.ExitCode}): {stderr}");
+
+        var expectedLine = $"select vdisk file=\"{trickyPath}\"";
+        Assert(stdout.Contains(expectedLine, StringComparison.Ordinal),
+            $"PowerShell evaluated output did not match exact original path!\nExpected line: {expectedLine}\nActual stdout:\n{stdout}");
+    }
+
+    private static void TestStorageCorruptFallbackAndAuditLineTolerance(string sandbox)
+    {
+        var caseRoot = Path.Combine(sandbox, "qa6_storage_tolerance");
+        var isolatedStore = new AppDataStore(Path.Combine(caseRoot, "_appdata"));
+
+        // 1) Corrupt rules.json must be backed up to rules.json.corrupt.<timestamp> before fallback + audit warning
+        const string corruptPayload = "{ \"broken\": [1, 2, ";
+        File.WriteAllText(isolatedStore.RulesFilePath, corruptPayload, Encoding.UTF8);
+
+        var rules = isolatedStore.LoadRules();
+        Assert(rules.Count > 0, "LoadRules must fall back to non-empty default rules on corruption");
+
+        var backups = Directory.GetFiles(isolatedStore.BaseDirectory, "rules.json.corrupt.*");
+        Assert(backups.Length == 1, $"Expected exactly 1 rules.json.corrupt.* backup file, got {backups.Length}");
+        Assert(File.ReadAllText(backups[0], Encoding.UTF8) == corruptPayload,
+            "Backup file must preserve the exact original corrupt rules.json content");
+
+        var warningLogs = isolatedStore.LoadAuditLogs(20);
+        Assert(warningLogs.Any(l => l.Action == "RulesCorruptFallback" && l.Result == "Warning"),
+            "LoadRules corrupt fallback must append a Warning audit log entry");
+
+        // 2) Corrupt lines in the middle AND at the tail of audit.ndjson must only skip bad lines, preserving all valid records
+        isolatedStore.AppendAuditLog(new AuditLogEntry
+        {
+            Action = "ValidBefore",
+            Module = "QA6",
+            TargetPath = @"C:\test\before.tmp",
+            Result = "Success",
+            Detail = "entry-1"
+        });
+        File.AppendAllText(isolatedStore.AuditLogPath, "{not-valid-json-middle-line\n", Encoding.UTF8);
+        isolatedStore.AppendAuditLog(new AuditLogEntry
+        {
+            Action = "ValidAfter",
+            Module = "QA6",
+            TargetPath = @"C:\test\after.tmp",
+            Result = "Success",
+            Detail = "entry-2"
+        });
+        // Insert truncated corrupt tail line (previously broke Reverse() iteration on line 1!)
+        File.AppendAllText(isolatedStore.AuditLogPath, "{\"Action\":\"TruncatedTail\"", Encoding.UTF8);
+
+        var loadedLogs = isolatedStore.LoadAuditLogs(50);
+        Assert(loadedLogs.Any(l => l.Action == "ValidAfter" && l.Detail == "entry-2"),
+            "LoadAuditLogs must survive trailing corrupt line and return ValidAfter");
+        Assert(loadedLogs.Any(l => l.Action == "ValidBefore" && l.Detail == "entry-1"),
+            "LoadAuditLogs must survive middle corrupt line and return ValidBefore");
+        Assert(loadedLogs.Any(l => l.Action == "RulesCorruptFallback"),
+            "LoadAuditLogs must still include earlier RulesCorruptFallback record");
     }
 }

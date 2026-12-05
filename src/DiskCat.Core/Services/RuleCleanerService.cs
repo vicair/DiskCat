@@ -321,17 +321,16 @@ public sealed class RuleCleanerService
 
     public static string BuildWslCompactScript(string vhdxPath)
     {
-        var escaped = vhdxPath.Replace("'", "''");
         return $"""
             # 在管理员 PowerShell 中运行以下命令，安全压缩 WSL2 / Docker 虚拟磁盘：
             wsl --shutdown
-            @"
-            select vdisk file="{escaped}"
+            @'
+            select vdisk file="{vhdxPath}"
             attach vdisk readonly
             compact vdisk
             detach vdisk
             exit
-            "@ | diskpart
+            '@ | diskpart
             """;
     }
 

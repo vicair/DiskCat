@@ -123,6 +123,13 @@ public sealed class JunctionMoverService
         if (!PathGuard.IsSafeToRelocate(normSource, normTargetParent, _store.BaseDirectory, out var guardReason))
             throw new InvalidOperationException($"安全护栏拦截: {guardReason}");
 
+        var nestedSourceLink = FindFirstNestedReparsePoint(normSource, ct);
+        if (nestedSourceLink is not null)
+        {
+            throw new InvalidOperationException(
+                $"安全护栏拦截：源目录内部包含嵌套软链接或 NTFS Junction（{nestedSourceLink}）。为防止搬迁过程中静默丢失链接结构，已中止无损搬家，请先手动处理该嵌套链接。");
+        }
+
         var leafName = Path.GetFileName(normSource);
         var finalTarget = Path.Combine(normTargetParent, leafName);
         if (Directory.Exists(finalTarget))
@@ -268,6 +275,19 @@ public sealed class JunctionMoverService
             if (!Directory.Exists(entry.TargetPath))
                 throw new DirectoryNotFoundException($"目标盘目录不存在: {entry.TargetPath}");
 
+            if (Win32Native.IsReparsePoint(entry.TargetPath))
+            {
+                throw new InvalidOperationException(
+                    $"安全护栏拦截：目标盘目录本身已成为软链接或 NTFS Junction（{entry.TargetPath}），无法执行无损搬回。");
+            }
+
+            var nestedTargetLink = FindFirstNestedReparsePoint(entry.TargetPath, ct);
+            if (nestedTargetLink is not null)
+            {
+                throw new InvalidOperationException(
+                    $"安全护栏拦截：目标盘目录内部包含嵌套软链接或 NTFS Junction（{nestedTargetLink}）。为防止搬回过程中静默丢失链接结构，已中止搬回操作，请先手动处理该嵌套链接。");
+            }
+
             var (expectedBytes, expectedFiles) = MeasureDir(entry.TargetPath, ct);
             var origParent = Path.GetDirectoryName(entry.OriginalPath) ?? throw new InvalidOperationException("无效原路径");
             if (Win32Native.TryGetFreeDiskSpace(origParent, out var freeSpace, out _))
@@ -354,6 +374,39 @@ public sealed class JunctionMoverService
                 ArchiveWarning = archived ? null : (qErr ?? "旧目标目录未能自动移入隔离区")
             };
         }, ct);
+    }
+
+    /// <summary>
+    /// Recursively checks whether any descendant file or subdirectory under rootDir is an NTFS ReparsePoint
+    /// (directory junction, symlink, etc.). Returns the first offending path, or null if none exist.
+    /// </summary>
+    private static string? FindFirstNestedReparsePoint(string rootDir, CancellationToken ct)
+    {
+        var stack = new Stack<string>();
+        stack.Push(rootDir);
+
+        while (stack.Count > 0)
+        {
+            ct.ThrowIfCancellationRequested();
+            var current = stack.Pop();
+
+            foreach (var file in Directory.EnumerateFiles(current))
+            {
+                ct.ThrowIfCancellationRequested();
+                if (Win32Native.IsReparsePoint(file))
+                    return file;
+            }
+
+            foreach (var sub in Directory.EnumerateDirectories(current))
+            {
+                ct.ThrowIfCancellationRequested();
+                if (Win32Native.IsReparsePoint(sub))
+                    return sub;
+                stack.Push(sub);
+            }
+        }
+
+        return null;
     }
 
     private static (long bytes, int files) MeasureDir(string dirPath, CancellationToken ct)

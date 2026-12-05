@@ -9,7 +9,18 @@ public static class PathGuard
     private static readonly string ProgramFiles = Normalize(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles));
     private static readonly string ProgramFilesX86 = Normalize(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86));
     private static readonly string UserProfile = Normalize(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+    private static readonly string UsersRoot = Normalize(
+        Path.GetDirectoryName(UserProfile) ?? Path.Combine(Path.GetPathRoot(SystemRoot) ?? @"C:\", "Users"));
+    private static readonly string UserTempRoot = Normalize(Path.GetTempPath());
     private static readonly string ProgramData = Normalize(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData));
+
+    // Volume-root OS folders protected across EVERY drive letter (C:\, D:\, E:\, ...)
+    private static readonly string[] VolumeRootProtectedFolders =
+    [
+        "$Recycle.Bin",
+        "System Volume Information",
+        "Recovery"
+    ];
 
     private static readonly string[] AlwaysBlockedExactOrPrefix = BuildHardBlockedPaths();
 
@@ -47,9 +58,6 @@ public static class PathGuard
         AddIfValid(Path.Combine(SystemRoot, "Fonts"));
         AddIfValid(Path.Combine(SystemRoot, "assembly"));
         AddIfValid(Path.Combine(ProgramData, "Microsoft", "Windows Defender"));
-        AddIfValid(@"C:\Recovery");
-        AddIfValid(@"C:\System Volume Information");
-        AddIfValid(@"C:\$Recycle.Bin");
 
         return list.ToArray();
     }
@@ -113,7 +121,7 @@ public static class PathGuard
             ProgramFiles,
             ProgramFilesX86,
             ProgramData,
-            @"C:\Users",
+            UsersRoot,
             UserProfile,
             Normalize(Path.Combine(UserProfile, "AppData")),
             Normalize(Path.Combine(UserProfile, "AppData", "Local")),
@@ -132,6 +140,21 @@ public static class PathGuard
             {
                 reason = $"系统或用户核心根目录受保护: {exact}";
                 return true;
+            }
+        }
+
+        // Volume-root protected folders on ANY drive letter ($Recycle.Bin, System Volume Information, Recovery)
+        var volRoot = Path.GetPathRoot(norm);
+        if (!string.IsNullOrEmpty(volRoot))
+        {
+            foreach (var volFolder in VolumeRootProtectedFolders)
+            {
+                var blockedVolPath = Normalize(Path.Combine(volRoot, volFolder));
+                if (IsSubPathOrEqual(norm, blockedVolPath))
+                {
+                    reason = $"路径位于受保护的磁盘系统目录内: {blockedVolPath}";
+                    return true;
+                }
             }
         }
 
@@ -159,11 +182,44 @@ public static class PathGuard
     }
 
     /// <summary>
+    /// Returns true if the path IS ITSELF a contents-only OS/user cache root (such as C:\Windows\Temp or %TEMP%)
+    /// whose child items may be cleaned by RuleCleaner, but whose directory itself must NEVER be moved or deleted.
+    /// </summary>
+    public static bool IsProtectedCacheRootSelf(string path, out string reason)
+    {
+        reason = string.Empty;
+        var norm = Normalize(path);
+        if (string.IsNullOrWhiteSpace(norm)) return false;
+
+        foreach (var allowed in AllowedWindowsSubpaths)
+        {
+            if (!string.IsNullOrEmpty(allowed) && string.Equals(norm, allowed, StringComparison.OrdinalIgnoreCase))
+            {
+                reason = $"系统白名单缓存目录本体受保护（仅允许清理内部子项）: {allowed}";
+                return true;
+            }
+        }
+
+        var currentTemp = Normalize(Path.GetTempPath());
+        if ((!string.IsNullOrEmpty(UserTempRoot) && string.Equals(norm, UserTempRoot, StringComparison.OrdinalIgnoreCase)) ||
+            (!string.IsNullOrEmpty(currentTemp) && string.Equals(norm, currentTemp, StringComparison.OrdinalIgnoreCase)))
+        {
+            reason = $"用户临时目录 (%TEMP%) 本体受保护（仅允许清理内部子项）: {norm}";
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
     /// Extra check for Junction Mover: forbids moving Windows, Program Files, or DiskCat's own data folder.
     /// </summary>
     public static bool IsSafeToRelocate(string sourcePath, string targetDriveOrDir, string appDataBaseDir, out string reason)
     {
         if (IsHardProtected(sourcePath, out reason))
+            return false;
+
+        if (IsProtectedCacheRootSelf(sourcePath, out reason))
             return false;
 
         var normSrc = Normalize(sourcePath);
@@ -198,7 +254,10 @@ public static class PathGuard
 
     public static bool IsProtectedChatData(string path)
     {
-        var lower = path.ToLowerInvariant();
+        var norm = Normalize(path);
+        var lower = norm.ToLowerInvariant();
+        if (lower.EndsWith("\\msg", StringComparison.Ordinal))
+            return true;
         foreach (var token in ProtectedChatDataTokens)
         {
             if (lower.Contains(token.ToLowerInvariant(), StringComparison.Ordinal))

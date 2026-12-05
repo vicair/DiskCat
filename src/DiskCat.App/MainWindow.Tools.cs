@@ -67,6 +67,7 @@ public partial class MainWindow
     private async void MoverExecute_Click(object sender, RoutedEventArgs e)
     {
         if (_isMoverBusy) return;
+        if (!EnsureNoActiveTransaction("C 盘大目录无损搬家")) return;
 
         var src = MoverSourceBox.Text.Trim();
         var dstParent = MoverTargetBox.Text.Trim();
@@ -82,21 +83,23 @@ public partial class MainWindow
             "无损搬家确认", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
             return;
 
+        if (!TryBeginExclusiveTransaction("C 盘大目录无损搬家", out var txScope)) return;
+
         _isMoverBusy = true;
-        SetMoverActionControlsEnabled(false);
-        MoverProgressBar.Visibility = Visibility.Visible;
-        MoverProgressBar.Value = 5;
-
-        var progress = new Progress<MoverProgressInfo>(p =>
-        {
-            MoverProgressBar.Value = p.Percent;
-            MoverStatusText.Text = $"{p.StepTitle} · {p.Detail}";
-        });
-
         try
         {
+            SetMoverActionControlsEnabled(false);
+            MoverProgressBar.Visibility = Visibility.Visible;
+            MoverProgressBar.Value = 5;
+
+            var progress = new Progress<MoverProgressInfo>(p =>
+            {
+                MoverProgressBar.Value = p.Percent;
+                MoverStatusText.Text = $"{p.StepTitle} · {p.Detail}";
+            });
+
             MovedJunctionEntry entry;
-            using (BeginTransaction())
+            using (txScope)
             {
                 entry = await _moverService.MoveWithJunctionAsync(src, dstParent, progress);
             }
@@ -125,6 +128,7 @@ public partial class MainWindow
         }
         finally
         {
+            txScope?.Dispose();
             _isMoverBusy = false;
             SetMoverActionControlsEnabled(true);
             MoverProgressBar.Visibility = Visibility.Collapsed;
@@ -153,6 +157,7 @@ public partial class MainWindow
     private async void JunctionMoveBack_Click(object sender, RoutedEventArgs e)
     {
         if (_isMoverBusy) return;
+        if (!EnsureNoActiveTransaction("无损搬家搬回原位")) return;
         if ((sender as FrameworkElement)?.DataContext is not ManagedJunctionRow row) return;
 
         if (MessageBox.Show(
@@ -160,21 +165,23 @@ public partial class MainWindow
             "搬回原位确认", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
             return;
 
+        if (!TryBeginExclusiveTransaction("无损搬家搬回原位", out var txScope)) return;
+
         _isMoverBusy = true;
-        SetMoverActionControlsEnabled(false);
-        MoverProgressBar.Visibility = Visibility.Visible;
-        MoverProgressBar.Value = 5;
-
-        var progress = new Progress<MoverProgressInfo>(p =>
-        {
-            MoverProgressBar.Value = p.Percent;
-            MoverStatusText.Text = $"{p.StepTitle} · {p.Detail}";
-        });
-
         try
         {
+            SetMoverActionControlsEnabled(false);
+            MoverProgressBar.Visibility = Visibility.Visible;
+            MoverProgressBar.Value = 5;
+
+            var progress = new Progress<MoverProgressInfo>(p =>
+            {
+                MoverProgressBar.Value = p.Percent;
+                MoverStatusText.Text = $"{p.StepTitle} · {p.Detail}";
+            });
+
             MoveBackResult result;
-            using (BeginTransaction())
+            using (txScope)
             {
                 result = await _moverService.MoveBackAsync(row.Entry.Id, progress);
             }
@@ -200,6 +207,7 @@ public partial class MainWindow
         }
         finally
         {
+            txScope?.Dispose();
             _isMoverBusy = false;
             SetMoverActionControlsEnabled(true);
             MoverProgressBar.Visibility = Visibility.Collapsed;
@@ -468,6 +476,7 @@ public partial class MainWindow
     private async void DupQuarantine_Click(object sender, RoutedEventArgs e)
     {
         if (_isDupQuarantining) return;
+        if (!EnsureNoActiveTransaction("重复文件副本移入隔离区")) return;
 
         var targets = _duplicateRows.Where(r => r.IsSelected).Select(r => r.FullPath).ToList();
         if (targets.Count == 0)
@@ -489,20 +498,22 @@ public partial class MainWindow
             }
         }
 
-        _isDupQuarantining = true;
-        _dupQuarantineCts?.Dispose();
-        _dupQuarantineCts = new CancellationTokenSource();
-        SetDupActionControlsEnabled(false);
-        DupQuarantineCancelBtn.Content = "⏹ 停止";
-        DupQuarantineCancelBtn.IsEnabled = true;
-        DupQuarantineCancelBtn.Visibility = Visibility.Visible;
-        DupProgressBar.Visibility = Visibility.Visible;
-        var progress = new Progress<string>(msg => DupStatusText.Text = msg);
+        if (!TryBeginExclusiveTransaction("重复文件副本移入隔离区", out var txScope)) return;
 
+        _isDupQuarantining = true;
         try
         {
+            _dupQuarantineCts?.Dispose();
+            _dupQuarantineCts = new CancellationTokenSource();
+            SetDupActionControlsEnabled(false);
+            DupQuarantineCancelBtn.Content = "⏹ 停止";
+            DupQuarantineCancelBtn.IsEnabled = true;
+            DupQuarantineCancelBtn.Visibility = Visibility.Visible;
+            DupProgressBar.Visibility = Visibility.Visible;
+            var progress = new Progress<string>(msg => DupStatusText.Text = msg);
+
             OperationSummary summary;
-            using (BeginTransaction())
+            using (txScope)
             {
                 summary = await Task.Run(() =>
                     _quarantineService.MoveBatchToQuarantine(targets, "DuplicateFinder", "重复文件清理副本", progress, _dupQuarantineCts.Token));
@@ -522,6 +533,7 @@ public partial class MainWindow
         }
         finally
         {
+            txScope?.Dispose();
             _isDupQuarantining = false;
             _dupQuarantineCts?.Dispose();
             _dupQuarantineCts = null;

@@ -120,9 +120,7 @@ public sealed class QuarantineService
                 VolumeRoot = volumeRoot
             };
 
-            var entries = _store.LoadQuarantineEntries();
-            entries.Add(entry);
-            _store.SaveQuarantineEntries(entries);
+            _store.UpdateQuarantineEntries(entries => entries.Add(entry));
 
             _store.AppendAuditLog(new AuditLogEntry
             {
@@ -164,6 +162,12 @@ public sealed class QuarantineService
         if (!bypassNonSystemChecks && PathGuard.IsHardProtected(normSource, out var protectReason))
         {
             errorMessage = $"安全护栏拦截: {protectReason}";
+            return null;
+        }
+
+        if (!bypassNonSystemChecks && PathGuard.IsProtectedCacheRootSelf(normSource, out var cacheRootReason))
+        {
+            errorMessage = $"安全护栏拦截: {cacheRootReason}";
             return null;
         }
 
@@ -317,9 +321,7 @@ public sealed class QuarantineService
             }
             else
             {
-                var entries = _store.LoadQuarantineEntries();
-                entries.Add(entry);
-                _store.SaveQuarantineEntries(entries);
+                _store.UpdateQuarantineEntries(entries => entries.Add(entry));
             }
 
             var audit = new AuditLogEntry
@@ -460,9 +462,8 @@ public sealed class QuarantineService
         {
             if (pendingEntries.Count > 0)
             {
-                var all = _store.LoadQuarantineEntries();
-                all.AddRange(pendingEntries);
-                _store.SaveQuarantineEntries(all);
+                var batchToAdd = pendingEntries.ToList();
+                _store.UpdateQuarantineEntries(all => all.AddRange(batchToAdd));
                 pendingEntries.Clear();
             }
 
@@ -563,41 +564,38 @@ public sealed class QuarantineService
         IEnumerable<string> entryIds,
         IProgress<string>? progress = null,
         CancellationToken ct = default)
+        => RestoreEntriesCore(entryIds, forceCrossVolume: false, progress, ct);
+
+    internal OperationSummary RestoreEntriesCore(
+        IEnumerable<string> entryIds,
+        bool forceCrossVolume,
+        IProgress<string>? progress = null,
+        CancellationToken ct = default)
     {
         var summary = new OperationSummary();
         var idSet = new HashSet<string>(entryIds, StringComparer.OrdinalIgnoreCase);
-        var all = _store.LoadQuarantineEntries();
-        var remaining = new List<QuarantineEntry>(all.Count);
+        var targets = _store.LoadQuarantineEntries()
+            .Where(e => idSet.Contains(e.Id))
+            .ToList();
+        var removedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var pendingAudits = new List<AuditLogEntry>();
-        int totalTargets = all.Count(e => idSet.Contains(e.Id));
-        int handledTargets = 0;
+        int totalTargets = targets.Count;
         long lastProgressTick = 0;
 
         try
         {
-            for (int i = 0; i < all.Count; i++)
+            for (int i = 0; i < targets.Count; i++)
             {
-                var entry = all[i];
-                if (!idSet.Contains(entry.Id))
-                {
-                    remaining.Add(entry);
-                    continue;
-                }
+                var entry = targets[i];
 
                 if (ct.IsCancellationRequested)
                 {
                     summary.WasCancelled = true;
-                    // Keep this and all remaining entries untouched in quarantine manifest!
-                    for (int j = i; j < all.Count; j++)
-                    {
-                        remaining.Add(all[j]);
-                        if (idSet.Contains(all[j].Id))
-                            summary.RemainingCount++;
-                    }
+                    summary.RemainingCount = targets.Count - i;
                     break;
                 }
 
-                handledTargets++;
+                int handledTargets = i + 1;
                 long now = Environment.TickCount64;
                 if (progress is not null && (handledTargets == 1 || handledTargets == totalTargets || now - lastProgressTick >= 80))
                 {
@@ -614,6 +612,7 @@ public sealed class QuarantineService
 
                     if (!existsInVault)
                     {
+                        removedIds.Add(entry.Id);
                         summary.SkippedCount++;
                         summary.Failures.Add(new OperationItemFailure
                         {
@@ -639,7 +638,7 @@ public sealed class QuarantineService
                     // Avoid overwriting if a file/folder already exists at original path (millisecond + sequence collision guard)
                     var targetPath = ResolveNonConflictingRestorePath(entry.OriginalPath, entry.IsDirectory);
 
-                    bool sameVol = string.Equals(
+                    bool sameVol = !forceCrossVolume && string.Equals(
                         Path.GetPathRoot(entry.QuarantinePath),
                         Path.GetPathRoot(targetPath),
                         StringComparison.OrdinalIgnoreCase);
@@ -668,6 +667,7 @@ public sealed class QuarantineService
 
                     CleanupEmptyEntryContainer(entry.QuarantinePath);
 
+                    removedIds.Add(entry.Id);
                     summary.SucceededCount++;
                     summary.AffectedBytes += entry.SizeBytes;
                     summary.SucceededPaths.Add(targetPath);
@@ -683,31 +683,14 @@ public sealed class QuarantineService
                 }
                 catch (OperationCanceledException)
                 {
-                    if (!string.IsNullOrEmpty(partialRestoreTarget))
-                    {
-                        try
-                        {
-                            if (entry.IsDirectory && Directory.Exists(partialRestoreTarget))
-                                SafeDeleteDirectoryNoFollow(partialRestoreTarget);
-                            else if (!entry.IsDirectory && File.Exists(partialRestoreTarget))
-                                ClearReadOnlyAndDeleteFile(partialRestoreTarget);
-                        }
-                        catch { }
-                    }
-
+                    TryCleanupPartialRestoreTarget(partialRestoreTarget, entry.IsDirectory);
                     summary.WasCancelled = true;
-                    // Preserve this and all remaining entries intact in manifest
-                    for (int j = i; j < all.Count; j++)
-                    {
-                        remaining.Add(all[j]);
-                        if (idSet.Contains(all[j].Id))
-                            summary.RemainingCount++;
-                    }
+                    summary.RemainingCount = targets.Count - i;
                     break;
                 }
                 catch (Exception ex)
                 {
-                    remaining.Add(entry);
+                    TryCleanupPartialRestoreTarget(partialRestoreTarget, entry.IsDirectory);
                     summary.SkippedCount++;
                     summary.Failures.Add(new OperationItemFailure
                     {
@@ -719,12 +702,32 @@ public sealed class QuarantineService
         }
         finally
         {
-            _store.SaveQuarantineEntries(remaining);
+            if (removedIds.Count > 0)
+            {
+                _store.UpdateQuarantineEntries(entries =>
+                    entries.RemoveAll(e => removedIds.Contains(e.Id)));
+            }
             if (pendingAudits.Count > 0)
                 _store.AppendAuditLogs(pendingAudits);
         }
 
         return summary;
+    }
+
+    private static void TryCleanupPartialRestoreTarget(string? partialRestoreTarget, bool isDirectory)
+    {
+        if (string.IsNullOrEmpty(partialRestoreTarget)) return;
+        try
+        {
+            if (isDirectory && Directory.Exists(partialRestoreTarget))
+                SafeDeleteDirectoryNoFollow(partialRestoreTarget);
+            else if (!isDirectory && File.Exists(partialRestoreTarget))
+                ClearReadOnlyAndDeleteFile(partialRestoreTarget);
+        }
+        catch
+        {
+            // best-effort cleanup of incomplete cross-volume restore target
+        }
     }
 
     public OperationSummary PurgeEntries(
@@ -734,38 +737,29 @@ public sealed class QuarantineService
     {
         var summary = new OperationSummary();
         var idSet = new HashSet<string>(entryIds, StringComparer.OrdinalIgnoreCase);
-        var all = _store.LoadQuarantineEntries();
-        var remaining = new List<QuarantineEntry>(all.Count);
+        var targets = _store.LoadQuarantineEntries()
+            .Where(e => idSet.Contains(e.Id))
+            .ToList();
+        var removedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var pendingAudits = new List<AuditLogEntry>();
         long batchFreedBytes = 0;
-        int totalTargets = all.Count(e => idSet.Contains(e.Id));
-        int handledTargets = 0;
+        int totalTargets = targets.Count;
         long lastProgressTick = 0;
 
         try
         {
-            for (int i = 0; i < all.Count; i++)
+            for (int i = 0; i < targets.Count; i++)
             {
-                var entry = all[i];
-                if (!idSet.Contains(entry.Id))
-                {
-                    remaining.Add(entry);
-                    continue;
-                }
+                var entry = targets[i];
 
                 if (ct.IsCancellationRequested)
                 {
                     summary.WasCancelled = true;
-                    for (int j = i; j < all.Count; j++)
-                    {
-                        remaining.Add(all[j]);
-                        if (idSet.Contains(all[j].Id))
-                            summary.RemainingCount++;
-                    }
+                    summary.RemainingCount = targets.Count - i;
                     break;
                 }
 
-                handledTargets++;
+                int handledTargets = i + 1;
                 long now = Environment.TickCount64;
                 if (progress is not null && (handledTargets == 1 || handledTargets == totalTargets || now - lastProgressTick >= 80))
                 {
@@ -786,6 +780,7 @@ public sealed class QuarantineService
 
                     CleanupEmptyEntryContainer(entry.QuarantinePath);
 
+                    removedIds.Add(entry.Id);
                     summary.SucceededCount++;
                     summary.AffectedBytes += entry.SizeBytes;
                     summary.SucceededPaths.Add(entry.OriginalPath);
@@ -802,7 +797,6 @@ public sealed class QuarantineService
                 }
                 catch (Exception ex)
                 {
-                    remaining.Add(entry);
                     summary.SkippedCount++;
                     summary.Failures.Add(new OperationItemFailure
                     {
@@ -814,7 +808,11 @@ public sealed class QuarantineService
         }
         finally
         {
-            _store.SaveQuarantineEntries(remaining);
+            if (removedIds.Count > 0)
+            {
+                _store.UpdateQuarantineEntries(entries =>
+                    entries.RemoveAll(e => removedIds.Contains(e.Id)));
+            }
             if (batchFreedBytes > 0)
                 _store.RecordFreedSpace(batchFreedBytes);
             if (pendingAudits.Count > 0)
@@ -1008,7 +1006,7 @@ public sealed class QuarantineService
             }
             catch { }
         }
-        catch (OperationCanceledException)
+        catch
         {
             try { if (File.Exists(destFile)) ClearReadOnlyAndDeleteFile(destFile); } catch { }
             throw;

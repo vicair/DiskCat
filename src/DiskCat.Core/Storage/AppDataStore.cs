@@ -64,11 +64,46 @@ public sealed class AppDataStore
                 return defaults;
             }
 
-            var loaded = LoadJson<List<CleanupRule>>(RulesFilePath);
+            List<CleanupRule>? loaded = null;
+            string? parseError = null;
+            try
+            {
+                var json = File.ReadAllText(RulesFilePath, Encoding.UTF8);
+                loaded = JsonSerializer.Deserialize<List<CleanupRule>>(json, JsonOptions);
+            }
+            catch (Exception ex)
+            {
+                parseError = ex.Message;
+            }
+
             if (loaded is null || loaded.Count == 0)
             {
+                string? backupPath = null;
+                try
+                {
+                    var stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff");
+                    backupPath = $"{RulesFilePath}.corrupt.{stamp}";
+                    File.Copy(RulesFilePath, backupPath, overwrite: true);
+                }
+                catch
+                {
+                    backupPath = null;
+                }
+
                 var defaults = DefaultRulesProvider.CreateDefaultRules();
                 SaveAtomic(RulesFilePath, defaults);
+
+                AppendAuditLogLocked(new AuditLogEntry
+                {
+                    Action = "RulesCorruptFallback",
+                    Module = "Storage",
+                    TargetPath = RulesFilePath,
+                    Result = "Warning",
+                    Detail = parseError is not null
+                        ? $"rules.json 解析失败（{parseError}），已备份损坏文件至 {backupPath ?? "备份失败"} 并回退为默认规则"
+                        : $"rules.json 内容为空或无效，已备份原文件至 {backupPath ?? "备份失败"} 并回退为默认规则"
+                });
+
                 return defaults;
             }
 
@@ -99,6 +134,20 @@ public sealed class AppDataStore
     public void SaveQuarantineEntries(List<QuarantineEntry> entries)
     {
         lock (_lock) SaveAtomic(QuarantineManifestPath, entries);
+    }
+
+    /// <summary>
+    /// Atomically reads, mutates, and persists the quarantine manifest under the store lock,
+    /// preventing concurrent read-modify-write races from dropping entries.
+    /// </summary>
+    public void UpdateQuarantineEntries(Action<List<QuarantineEntry>> mutate)
+    {
+        lock (_lock)
+        {
+            var entries = LoadJson<List<QuarantineEntry>>(QuarantineManifestPath) ?? [];
+            mutate(entries);
+            SaveAtomic(QuarantineManifestPath, entries);
+        }
     }
 
     public List<MovedJunctionEntry> LoadMovedJunctions()
@@ -275,15 +324,33 @@ public sealed class AppDataStore
 
         lock (_lock)
         {
-            try
-            {
-                File.AppendAllLines(AuditLogPath, lines, Encoding.UTF8);
-                RotateAuditLogIfExceedsLocked(DefaultMaxAuditLogBytes, DefaultAuditLogKeepLines);
-            }
-            catch
-            {
-                // never crash app over logging
-            }
+            AppendSerializedAuditLinesLocked(lines);
+        }
+    }
+
+    private void AppendAuditLogLocked(AuditLogEntry entry)
+    {
+        try
+        {
+            var line = JsonSerializer.Serialize(entry, CompactJsonOptions);
+            AppendSerializedAuditLinesLocked([line]);
+        }
+        catch
+        {
+            // never crash app over logging
+        }
+    }
+
+    private void AppendSerializedAuditLinesLocked(List<string> lines)
+    {
+        try
+        {
+            File.AppendAllLines(AuditLogPath, lines, Encoding.UTF8);
+            RotateAuditLogIfExceedsLocked(DefaultMaxAuditLogBytes, DefaultAuditLogKeepLines);
+        }
+        catch
+        {
+            // never crash app over logging
         }
     }
 
@@ -325,17 +392,24 @@ public sealed class AppDataStore
                 foreach (var line in File.ReadLines(AuditLogPath, Encoding.UTF8).Reverse())
                 {
                     if (string.IsNullOrWhiteSpace(line)) continue;
-                    var item = JsonSerializer.Deserialize<AuditLogEntry>(line, CompactJsonOptions);
-                    if (item is not null)
+                    try
                     {
-                        list.Add(item);
-                        if (list.Count >= maxItems) break;
+                        var item = JsonSerializer.Deserialize<AuditLogEntry>(line, CompactJsonOptions);
+                        if (item is not null)
+                        {
+                            list.Add(item);
+                            if (list.Count >= maxItems) break;
+                        }
+                    }
+                    catch
+                    {
+                        // skip malformed/corrupted single line while preserving all other valid logs
                     }
                 }
             }
             catch
             {
-                // ignore partial lines
+                // ignore file-level IO read errors
             }
             return list;
         }
