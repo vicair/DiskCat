@@ -1,0 +1,110 @@
+# ============================================================
+# Universal .gitignore for Multi-Stack + AI Agent Projects
+# ============================================================
+
+# --- OS & File System ---
+.DS_Store
+Thumbs.db
+desktop.ini
+~$*
+
+# --- IDEs & Editors ---
+.vs/
+.idea/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json.example
+
+# --- Secrets & Local Environment ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+gha-creds-*.json
+secrets.json
+
+# --- Local AI Harness / Agent Private State ---
+.gemini/
+.claude/settings.local.json
+.codex/
+.opencode/
+.aider*
+*.agent-scratch/
+
+# --- Logs, Caches & Test Sandboxes ---
+*.log
+crash.log
+logs/
+tmp/
+temp/
+_test_sandbox_*/
+.cache/
+
+# --- Release Binaries & Large Archives (Use GitHub Releases, NOT Git) ---
+publish/
+publish-*/
+release/
+releases/
+dist/
+build/
+out/
+*.exe
+*.dll
+*.pdb
+*.so
+*.dylib
+*.msi
+*.msix
+*.dmg
+*.pkg
+*.AppImage
+*.zip
+*.7z
+*.rar
+*.tar.gz
+
+# --- .NET / C# / WPF ---
+**/bin/
+**/obj/
+.dotnet_home/
+TestResults/
+*.nupkg
+*.snupkg
+
+# --- Node.js / TypeScript / Web ---
+node_modules/
+.pnpm-store/
+.npm/
+.next/
+.nuxt/
+.vite/
+coverage/
+*.tsbuildinfo
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+.uv-cache/
+
+# --- Rust / Go / C++ ---
+/target/
+CMakeFiles/
+CMakeCache.txt
+*.o
+*.a
+*.lib

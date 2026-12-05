@@ -1,0 +1,47 @@
+name: Bug 报告
+description: 反馈程序崩溃、逻辑错误或与预期不符的行为
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！尽量提供清晰的复现步骤与环境信息，有助于开发者与 AI 助手快速定位问题。
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: 问题描述
+      description: 简述遇到了什么问题，以及原本预期的行为是什么。
+      placeholder: 例如：在过滤列表后点击全选，隐藏项也被选中了……
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro-steps
+    attributes:
+      label: 复现步骤
+      description: 按顺序列出能稳定复现该问题的操作步骤。
+      value: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+
+  - type: input
+    id: version-and-env
+    attributes:
+      label: 版本与运行环境
+      description: 例如操作系统、版本号（Release Tag 或 Commit SHA）、运行时版本。
+      placeholder: 例如：Windows 11 24H2 x64 / v1.0.0（独立单文件版）
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs-or-screenshots
+    attributes:
+      label: 错误日志 / 截图（可选）
+      description: 可粘贴报错堆栈、crash.log 片段或直接拖入截图（请先脱敏个人路径与密钥）。
+    validations:
+      required: false

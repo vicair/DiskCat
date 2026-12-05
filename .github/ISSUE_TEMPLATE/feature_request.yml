@@ -1,0 +1,29 @@
+name: 功能建议
+description: 提出新功能想法、体验改进或规则扩展需求
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 想解决什么痛点？
+      description: 清晰描述你在什么场景下遇到了什么不便。
+      placeholder: 例如：目前需要每次手动点击扫描，希望能支持定时静默快照……
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: 期望的实现方式
+      description: 描述你理想中的交互、命令或配置形态。
+    validations:
+      required: true
+
+  - type: textarea
+    id: extra-context
+    attributes:
+      label: 补充参考或截图（可选）
+      description: 如有同类工具参考、草图或边界条件说明，可附在此处。
+    validations:
+      required: false

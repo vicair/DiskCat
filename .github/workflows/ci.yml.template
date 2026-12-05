@@ -1,0 +1,59 @@
+# ============================================================
+# 确定性 CI 兜底模板（复制本模板创建具体项目后，按技术栈取消注释并重命名为 ci.yml）
+# ============================================================
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    # 按项目平台选择：windows-latest / ubuntu-latest / macos-latest
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # --- 示例 1：.NET / C# / WPF（注意 WPF 需改为 runs-on: windows-latest） ---
+      # - name: Setup .NET
+      #   uses: actions/setup-dotnet@v4
+      #   with:
+      #     dotnet-version: '10.0.x' # 按项目 TFM 调整
+      # - name: Build (0 Error / 0 Warning)
+      #   run: dotnet build -c Release -warnaserror
+      # - name: Run Tests
+      #   run: dotnet test -c Release --no-build
+
+      # --- 示例 2：Node.js / TypeScript (pnpm) ---
+      # - name: Setup pnpm & Node
+      #   uses: pnpm/action-setup@v4
+      # - uses: actions/setup-node@v4
+      #   with:
+      #     node-version: '22'
+      #     cache: 'pnpm'
+      # - run: pnpm install --frozen-lockfile
+      # - run: pnpm lint
+      # - run: pnpm test
+      # - run: pnpm build
+
+      # --- 示例 3：Python (uv) ---
+      # - name: Setup uv
+      #   uses: astral-sh/setup-uv@v5
+      # - run: uv sync --frozen
+      # - run: uv run ruff check .
+      # - run: uv run pytest
+
+      - name: Placeholder check (启用具体技术栈后可删除此步)
+        run: echo "CI template active — replace this step with your build & test commands."

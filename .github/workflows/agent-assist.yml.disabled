@@ -1,0 +1,59 @@
+# ============================================================
+# 可选云端 Agent 协作工作流（默认禁用，避免个人小项目产生额外 API 费用）
+#
+# 启用方式（未来协作者/开源 Issue 增多时）：
+#   1. 将本文件重命名为 agent-assist.yml
+#   2. 在 GitHub 仓库 Settings -> Secrets and variables -> Actions 中配置 GEMINI_API_KEY
+#   3. 在 Issue 或 PR 评论区 @gemini-cli 下达指令（默认仅限仓库所有者/协作者触发，防刷爆额度与 Prompt 注入）
+#
+# 切换其他模型/引擎参考：
+#   - Claude Code：替换为 anthropics/claude-code-action@v1 + ANTHROPIC_API_KEY
+#   - OpenAI Codex：替换为 openai/codex-action@v1 + OPENAI_API_KEY
+#   - 多模型 PR 审查（含 DeepSeek/GPT/Claude/Gemini）：替换为 qodo-ai/pr-agent 或 github/gh-aw
+# ============================================================
+
+name: Cloud Agent Assistant (Disabled Template)
+
+on:
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      prompt:
+        description: "手动下发给云端 Agent 的只读分析或维护指令"
+        required: true
+        type: string
+
+permissions:
+  # 安全默认：仅开放代码只读 + Issue/PR 评论与打标权限，不授予直接写代码/推分支权限
+  contents: read
+  issues: write
+  pull-requests: write
+
+jobs:
+  gemini-assist:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        contains(github.event.comment.body, '@gemini-cli') &&
+        (
+          github.event.comment.author_association == 'OWNER' ||
+          github.event.comment.author_association == 'MEMBER' ||
+          github.event.comment.author_association == 'COLLABORATOR'
+        )
+      )
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Run Gemini CLI
+        uses: google-github-actions/run-gemini-cli@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        with:
+          prompt: ${{ github.event_name == 'workflow_dispatch' && inputs.prompt || github.event.comment.body }}
