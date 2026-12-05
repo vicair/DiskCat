@@ -6,27 +6,30 @@
 
 ---
 
-## 1. 项目概览（新建项目后填写）
+## 1. 项目概览
 
-- **项目名称**：`<ProjectName>`
-- **一句话定位**：`<解决什么问题 / 目标平台>`
-- **核心技术栈**：`<例如：C# .NET 11 WPF | Python 3.12 | TypeScript + Vite>`
-- **文档导航**：交接进度 `docs/HANDOFF.md`（新会话必读） · 验收清单 `docs/ACCEPTANCE_CHECKLIST.md` · 架构决策 `docs/DECISIONS.md` · 角色剧本 `prompts/`
+- **项目名称**：**DiskCat 喵盘管家**
+- **一句话定位**：面向 Windows 10/11 x64 的原生轻量仪表盘磁盘管家（隔离区优先安全清理、空间分析、C 盘无损搬家、体积快照对比与精确查重）
+- **核心技术栈**：`C# / .NET 11.0 (net11.0-windows)` 纯 WPF + Win32 P/Invoke（**零外部 NuGet 依赖**）
+- **源码边界**：全部纯项目代码、解决方案与发布脚本均收拢于 `src/`（与根目录 AI 协作规范及文档物理隔离）
+- **文档导航**：交接进度 [docs/HANDOFF.md](./docs/HANDOFF.md)（新会话必读） · 验收清单 [docs/ACCEPTANCE_CHECKLIST.md](./docs/ACCEPTANCE_CHECKLIST.md) · 架构决策 [docs/DECISIONS.md](./docs/DECISIONS.md) · 角色剧本 [prompts/](./prompts)
 
 ---
 
-## 2. 验证命令（新建项目后替换为真实命令）
+## 2. 验证命令
 
 ```powershell
-# 构建（目标 0 Error / 0 Warning）
-# <dotnet build -c Release | pnpm build | ...>
+# 全量构建（目标 0 Error / 0 Warning）
+dotnet build src/DiskCat.slnx -c Release -warnaserror
 
-# 自动化测试 / 回归验证
-# <dotnet test -c Release | pytest | pnpm test>
+# 自动化端到端测试（8 项真实 NTFS 沙盒 E2E；含 NTFS Junction 用例，需在非沙盒普通 Windows 权限下运行）
+dotnet run --project src/DiskCat.Tests/DiskCat.Tests.csproj -c Release
 
-# 代码格式 / 静态检查（如有）
-# <dotnet format --verify-no-changes | ruff check . | pnpm lint>
+# 一键打包轻量依赖版 (src/publish/) + 跨机零依赖单文件绿色版 (src/publish-standalone/DiskCat.exe)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\src\build-release.ps1 -Mode All -RunTests
 ```
+
+> 若在受限终端沙盒内执行 `dotnet build`，请按下方修正案 `A2` 关闭 Telemetry、MSBuild Server 与 SharedCompilation。
 
 ---
 
@@ -64,4 +67,6 @@
 
 > 按 `R12` 棘轮机制：每在本项目踩到一次可复发的技术坑，在此追加 `A1`、`A2`...，定期合并或清理过时条目。
 
-- **A1（示例，新项目可按需替换）**：涉及单文件打包或跨机分发时，必须将产物拷贝至隔离空目录做一次独立冒烟启动验证，确认零缺失运行库与零崩溃日志。
+- **A1（.NET 11 WPF 单文件打包与隔离冒烟）**：`.NET 11` WPF 混合模式程序集 `DirectWriteForwarder.dll` 无法从内存单文件直接加载，`PublishSingleFile=true` 必须保持 `IncludeNativeLibrariesForSelfExtract=true` 与 `IncludeAllContentForSelfExtract=true`（已内置于 `src/DiskCat.App/DiskCat.App.csproj` 与 `src/build-release.ps1`）。每次打包跨机单文件版后，必须将 `DiskCat.exe` 拷贝至隔离空目录做一次独立冒烟启动验证，确认零缺失运行库、零 `BadImageFormatException` 与零崩溃日志。
+- **A2（Windows 受限沙盒运行 `dotnet` 与 NTFS Junction 测试）**：在受限沙盒内执行 `dotnet build` 须设置 `DOTNET_CLI_TELEMETRY_OPTOUT=1`、`DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER=1`、`MSBUILDDISABLENODEREUSE=1`，并将 `DOTNET_CLI_HOME` / `NUGET_PACKAGES` / `APPDATA` / `LOCALAPPDATA` 重定向至工作区 `.dotnet_home`（已忽略），同时传入 `-nr:false -m:1 -p:UseSharedCompilation=false -p:RestoreConfigFile=src\NuGet.config`，以防注册表权限异常、命名管道挂死或拒绝访问用户目录 `NuGet.Config`；`DiskCat.Tests` 中第 2、5 项需创建 NTFS Junction（受限沙盒会返回 `Win32=5`），完整 8/8 回归测试须在非沙盒普通 Windows 权限下执行。
+- **A3（磁盘清理安全护栏不可绕过）**：除「专属隔离区」手动二次确认永久清空外，所有清理、去重、无损搬家旧目录操作必须一律先移入隔离区暂存；目录扫描、清理与彻底删除必须严格跳过 NTFS Reparse Point / Junction，绝不得绕过 `PathGuard` 对系统核心目录及微信/QQ 聊天数据库的硬编码保护。

@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="DiskCat.App/DiskCat.App.csproj" />
+  <Project Path="DiskCat.Core/DiskCat.Core.csproj" />
+  <Project Path="DiskCat.Tests/DiskCat.Tests.csproj" />
+</Solution>

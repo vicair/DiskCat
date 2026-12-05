@@ -8,9 +8,10 @@ Thumbs.db
 desktop.ini
 ~$*
 
-# --- IDEs & Editors ---
+# --- IDEs, Editors & Legacy VCS ---
 .vs/
 .idea/
+.plastic/
 *.suo
 *.user
 *.userosscache

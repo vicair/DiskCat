@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <AssemblyName>DiskCat</AssemblyName>
+    <RootNamespace>DiskCat.App</RootNamespace>
+    <LangVersion>latest</LangVersion>
+    <Version>1.0.0</Version>
+    <Product>DiskCat 喵盘管家</Product>
+    <Description>Windows 轻量仪表盘磁盘管家（隔离区优先安全清理）</Description>
+    <Copyright>Copyright © 2026 DiskCat 喵盘管家</Copyright>
+    <ApplicationIcon>Assets\DiskCat.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <!-- .NET 11 WPF 的 C++/CLI 混合模式程序集 DirectWriteForwarder.dll 无法直接从内存中单文件包加载，
+         单文件发布时需随原生库一同解包至临时缓存目录，避免启动时抛出 BadImageFormatException -->
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <IncludeAllContentForSelfExtract Condition="'$(PublishSingleFile)' == 'true'">true</IncludeAllContentForSelfExtract>
+    <NoWarn Condition="'$(PublishSingleFile)' == 'true'">$(NoWarn);NETSDK1244</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Resource Include="Assets\DiskCat.ico" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\DiskCat.Core\DiskCat.Core.csproj" />
+  </ItemGroup>
+</Project>
