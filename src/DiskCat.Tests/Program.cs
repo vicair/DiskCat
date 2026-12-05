@@ -749,7 +749,6 @@ internal static class Program
         var caseRoot = Path.Combine(sandbox, "qa2_pathguard");
         var isolatedStore = new AppDataStore(Path.Combine(caseRoot, "_appdata"));
         var q = new QuarantineService(isolatedStore);
-        var cleaner = new RuleCleanerService(isolatedStore, q);
 
         // 1) Volume-root OS folders blocked on ANY drive letter (not just C:\)
         Assert(PathGuard.IsHardProtected(@"D:\$Recycle.Bin", out _), @"D:\$Recycle.Bin must be hard-protected");
@@ -770,10 +769,46 @@ internal static class Program
         Assert(!PathGuard.IsProtectedChatData(@"C:\Users\me\Documents\WeChat Files\wxid_1\CacheMsg"),
             "Unrelated folder ending in CacheMsg should not be falsely matched as \\Msg");
 
+        // 2b) [QA R2-1] Win32 extended-length & device prefixes (\\?\, \\.\, \\?\UNC\, \\.\UNC\) must NEVER bypass guardrails
+        var winDir = PathGuard.Normalize(Environment.GetFolderPath(Environment.SpecialFolder.Windows));
+        var winSystem32 = Path.Combine(winDir, "System32");
+        var winTemp = Path.Combine(winDir, "Temp");
+        var userTemp = PathGuard.Normalize(Path.GetTempPath());
+
+        Assert(string.Equals(PathGuard.Normalize(@"\\?\" + winSystem32), winSystem32, StringComparison.OrdinalIgnoreCase),
+            "Normalize must strip \\\\?\\ prefix from drive paths");
+        Assert(string.Equals(PathGuard.Normalize(@"\\?\C:\"), @"C:\", StringComparison.OrdinalIgnoreCase),
+            "Normalize must preserve drive root C:\\ after stripping \\\\?\\");
+        Assert(string.Equals(PathGuard.Normalize(@"\\?\UNC\server\share\dir\"), @"\\server\share\dir", StringComparison.OrdinalIgnoreCase),
+            "Normalize must rewrite \\\\?\\UNC\\ to standard \\\\server\\share");
+        Assert(string.Equals(PathGuard.Normalize(@"\\.\UNC\server\share\dir"), @"\\server\share\dir", StringComparison.OrdinalIgnoreCase),
+            "Normalize must rewrite \\\\.\\UNC\\ to standard \\\\server\\share");
+
+        Assert(PathGuard.IsHardProtected(@"\\?\" + winSystem32, out _), @"\\?\C:\Windows\System32 must be hard-protected");
+        Assert(PathGuard.IsHardProtected(@"\\?\" + winTemp + @"\..\System32", out _), @"\\?\...\Temp\..\System32 traversal must be hard-protected");
+        Assert(PathGuard.IsHardProtected(@"\\.\D:\$Recycle.Bin", out _), @"\\.\D:\$Recycle.Bin must be hard-protected");
+        Assert(PathGuard.IsHardProtected(@"\\?\D:\System Volume Information", out _), @"\\?\D:\System Volume Information must be hard-protected");
+        Assert(PathGuard.IsProtectedCacheRootSelf(@"\\?\" + winTemp, out _), @"\\?\C:\Windows\Temp must be flagged as protected cache root");
+        Assert(PathGuard.IsProtectedCacheRootSelf(@"\\?\" + userTemp, out _), @"\\?\%TEMP% must be flagged as protected cache root");
+        Assert(!PathGuard.IsSafeToRelocate(@"\\?\" + winSystem32, @"D:\Moved", isolatedStore.BaseDirectory, out _),
+            @"\\?\C:\Windows\System32 must be rejected by IsSafeToRelocate");
+        Assert(PathGuard.IsProtectedChatData(@"\\?\C:\Users\me\Documents\WeChat Files\wxid_1\Msg"),
+            @"\\?\...\WeChat Files\wxid_1\Msg must be protected by IsProtectedChatData");
+
+        var prefSysMove = q.MoveToQuarantine(@"\\?\" + winSystem32, "QA2-R2", "attempt-prefixed-system32", out var prefSysErr);
+        Assert(prefSysMove is null && !string.IsNullOrWhiteSpace(prefSysErr) && prefSysErr.Contains("安全护栏", StringComparison.Ordinal),
+            $"MoveToQuarantine must reject \\\\?\\System32, got err={prefSysErr}");
+
+        var prefWinTempMove = q.MoveToQuarantine(@"\\?\" + winTemp, "QA2-R2", "attempt-prefixed-wintemp", out var prefWinTempErr);
+        Assert(prefWinTempMove is null && !string.IsNullOrWhiteSpace(prefWinTempErr) && prefWinTempErr.Contains("安全护栏", StringComparison.Ordinal),
+            $"MoveToQuarantine must reject \\\\?\\Windows\\Temp, got err={prefWinTempErr}");
+
+        var prefUserTempMove = q.MoveToQuarantine(@"\\?\" + userTemp, "QA2-R2", "attempt-prefixed-usertemp", out var prefUserTempErr);
+        Assert(prefUserTempMove is null && !string.IsNullOrWhiteSpace(prefUserTempErr) && prefUserTempErr.Contains("安全护栏", StringComparison.Ordinal),
+            $"MoveToQuarantine must reject \\\\?\\%TEMP%, got err={prefUserTempErr}");
+
         // 3) Allowed cache roots (C:\Windows\Temp and %TEMP%) themselves blocked from MoveToQuarantine,
         //    while RuleCleaner still scans %TEMP% and cleans children inside it!
-        var winTemp = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Temp");
-        var userTemp = PathGuard.Normalize(Path.GetTempPath());
         Assert(PathGuard.IsProtectedCacheRootSelf(winTemp, out _), "C:\\Windows\\Temp self must be flagged as protected cache root");
         Assert(PathGuard.IsProtectedCacheRootSelf(userTemp, out _), "%TEMP% self must be flagged as protected cache root");
         Assert(!PathGuard.IsProtectedCacheRootSelf(Path.Combine(userTemp, "child.tmp"), out _), "Child of %TEMP% must be cleanable");
@@ -786,19 +821,26 @@ internal static class Program
         Assert(userTempMove is null && !string.IsNullOrWhiteSpace(userTempErr) && userTempErr.Contains("安全护栏", StringComparison.Ordinal),
             $"MoveToQuarantine must reject %TEMP% root, got err={userTempErr}");
 
-        // Create dedicated test file & subdir inside %TEMP% (never touching any real user %TEMP% files)
+        // Create dedicated test file, subdir, AND a same-volume temporary AppDataStore inside %TEMP%
+        // so QuarantineService uses the local temp vault instead of creating C:\.DiskCat_Quarantine when tests run on another drive!
         var tag = Guid.NewGuid().ToString("N")[..8];
+        var tempStoreDir = Path.Combine(userTemp, $"diskcat_qa2_store_{tag}");
         var tempTestFile = Path.Combine(userTemp, $"diskcat_qa2_{tag}.tmp");
         var tempTestSubDir = Path.Combine(userTemp, $"diskcat_qa2_dir_{tag}");
         var tempNestedFile = Path.Combine(tempTestSubDir, "nested.cache");
+        QuarantineService? tempQ = null;
         try
         {
+            var tempStore = new AppDataStore(tempStoreDir);
+            tempQ = new QuarantineService(tempStore);
+            var tempCleaner = new RuleCleanerService(tempStore, tempQ);
+
             Directory.CreateDirectory(tempTestSubDir);
             File.WriteAllBytes(tempTestFile, new byte[2048]);
             File.WriteAllBytes(tempNestedFile, new byte[1024]);
 
             // 3a) Verify RuleCleaner can still SCAN the %TEMP% root rule itself (read-only!)
-            isolatedStore.SaveRules(
+            tempStore.SaveRules(
             [
                 new CleanupRule
                 {
@@ -813,14 +855,14 @@ internal static class Program
                     Enabled = true
                 }
             ]);
-            var tempRootMatches = await cleaner.ScanRulesAsync([RuleCategory.SystemJunk]);
+            var tempRootMatches = await tempCleaner.ScanRulesAsync([RuleCategory.SystemJunk]);
             Assert(tempRootMatches.Count == 1 &&
                    tempRootMatches[0].MatchedPaths.Any(p => string.Equals(PathGuard.Normalize(p), userTemp, StringComparison.OrdinalIgnoreCase)) &&
                    tempRootMatches[0].TotalBytes >= 3072,
                 $"RuleCleaner failed to scan %TEMP% rule: Matched={tempRootMatches.FirstOrDefault()?.MatchedPaths.Count}, Bytes={tempRootMatches.FirstOrDefault()?.TotalBytes}");
 
             // 3b) Verify RuleCleaner can CLEAN child items inside %TEMP% without disturbing %TEMP% itself
-            isolatedStore.SaveRules(
+            tempStore.SaveRules(
             [
                 new CleanupRule
                 {
@@ -835,11 +877,11 @@ internal static class Program
                     Enabled = true
                 }
             ]);
-            var childMatches = await cleaner.ScanRulesAsync([RuleCategory.SystemJunk]);
+            var childMatches = await tempCleaner.ScanRulesAsync([RuleCategory.SystemJunk]);
             Assert(childMatches.Count == 1 && childMatches[0].TotalBytes == 3072,
                 $"Expected 3072 bytes for %TEMP% test children, got {childMatches.FirstOrDefault()?.TotalBytes}");
 
-            var cleanRes = await cleaner.CleanSelectedRulesAsync(childMatches);
+            var cleanRes = await tempCleaner.CleanSelectedRulesAsync(childMatches);
             Assert(cleanRes.SucceededCount >= 2 && cleanRes.SkippedCount == 0,
                 $"RuleCleaner should clean children under %TEMP%, got Succeeded={cleanRes.SucceededCount}, Skipped={cleanRes.SkippedCount}");
             Assert(Directory.Exists(userTemp), "%TEMP% root directory MUST remain intact!");
@@ -849,12 +891,16 @@ internal static class Program
         }
         finally
         {
-            // Clean up any test entries created in %TEMP% and its quarantine vault
-            var allEntries = q.GetAllEntries();
-            if (allEntries.Count > 0)
-                q.PurgeEntries(allEntries.Select(e => e.Id));
+            // Clean up all temporary test entries, files, and the same-volume temporary store inside %TEMP%
+            if (tempQ is not null)
+            {
+                var allEntries = tempQ.GetAllEntries();
+                if (allEntries.Count > 0)
+                    tempQ.PurgeEntries(allEntries.Select(e => e.Id));
+            }
             try { if (File.Exists(tempTestFile)) File.Delete(tempTestFile); } catch { }
             try { if (Directory.Exists(tempTestSubDir)) QuarantineService.SafeDeleteDirectoryNoFollow(tempTestSubDir); } catch { }
+            try { if (Directory.Exists(tempStoreDir)) QuarantineService.SafeDeleteDirectoryNoFollow(tempStoreDir); } catch { }
         }
     }
 

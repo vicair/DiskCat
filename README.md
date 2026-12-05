@@ -49,7 +49,7 @@ DiskCat/
 │   ├── DiskCat.slnx            # 解决方案文件
 │   ├── DiskCat.Core/           # 核心引擎、安全护栏、Win32 P/Invoke 与原子持久化
 │   ├── DiskCat.App/            # WPF 仪表盘桌面端（生成 DiskCat.exe）
-│   ├── DiskCat.Tests/          # 8 项真实 NTFS 沙盒端到端回归测试
+│   ├── DiskCat.Tests/          # 14 项真实 NTFS 沙盒端到端回归测试
 │   ├── build-release.ps1       # 一键构建与双形态打包脚本
 │   └── NuGet.config            # NuGet 源配置
 ├── docs/                       # 交接状态、架构决策与通用验收清单
@@ -69,7 +69,7 @@ cd DiskCat
 # 2. 全量构建（0 Error / 0 Warning）
 dotnet build src/DiskCat.slnx -c Release -warnaserror
 
-# 3. 运行自动化端到端测试（8 项全覆盖，需普通 Windows 权限以允许创建 NTFS Junction）
+# 3. 运行自动化端到端测试（14 项全覆盖，需普通 Windows 权限以允许创建 NTFS Junction）
 dotnet run --project src/DiskCat.Tests/DiskCat.Tests.csproj -c Release
 
 # 4. 一键打包（输出至 src/publish/ 与 src/publish-standalone/，已被 .gitignore 忽略）
@@ -93,7 +93,7 @@ gh release create v1.0.0 .\src\publish-standalone\DiskCat.exe --generate-notes
 - **软件验收清单**：[docs/ACCEPTANCE_CHECKLIST.md](./docs/ACCEPTANCE_CHECKLIST.md)
 - **可复用 Agent 剧本**：[prompts/](./prompts)（包含开发会话、独立验收会话、GitHub 维护指令）
 
-欢迎通过 Issue 反馈 Bug 或提出建议，提交 PR 前请先确认本地构建与 8 项 E2E 测试全部通过，并勾选 PR 模板检查项。
+欢迎通过 Issue 反馈 Bug 或提出建议，提交 PR 前请先确认本地构建与 14 项 E2E 测试全部通过，并勾选 PR 模板检查项。
 
 ## License
 

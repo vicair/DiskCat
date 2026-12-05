@@ -62,6 +62,26 @@ public static class PathGuard
         return list.ToArray();
     }
 
+    private static string StripWin32DevicePrefix(string path)
+    {
+        if (path.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase) ||
+            path.StartsWith(@"\\.\UNC\", StringComparison.OrdinalIgnoreCase))
+        {
+            return @"\\" + path[8..];
+        }
+
+        if (path.StartsWith(@"\\?\", StringComparison.Ordinal) ||
+            path.StartsWith(@"\\.\", StringComparison.Ordinal))
+        {
+            var stripped = path[4..];
+            if (stripped.Length == 2 && char.IsLetter(stripped[0]) && stripped[1] == ':')
+                stripped += "\\";
+            return stripped;
+        }
+
+        return path;
+    }
+
     public static string Normalize(string path)
     {
         if (string.IsNullOrWhiteSpace(path)) return string.Empty;
@@ -69,13 +89,21 @@ public static class PathGuard
         {
             var expanded = Environment.ExpandEnvironmentVariables(path.Trim());
             var full = Path.GetFullPath(expanded);
+            var stripped = StripWin32DevicePrefix(full);
+            if (!ReferenceEquals(stripped, full))
+            {
+                full = Path.GetFullPath(stripped);
+            }
             if (full.Length > 3)
                 full = full.TrimEnd('\\', '/');
             return full;
         }
         catch
         {
-            return path.Trim().TrimEnd('\\', '/');
+            var fallback = StripWin32DevicePrefix(path.Trim());
+            if (fallback.Length > 3)
+                fallback = fallback.TrimEnd('\\', '/');
+            return fallback;
         }
     }
 

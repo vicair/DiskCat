@@ -96,15 +96,19 @@
 
                         <TextBlock Text="安全兜底" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" Margin="16,12,0,4" />
                         <RadioButton x:Name="NavQuarantine" Style="{StaticResource NavButtonStyle}" Checked="Nav_Checked" Tag="7">
-                            <DockPanel LastChildFill="False" Width="178">
-                                <StackPanel Orientation="Horizontal" DockPanel.Dock="Left">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
                                     <TextBlock Text="🛡️" Margin="0,0,10,0" />
-                                    <TextBlock Text="专属隔离区" />
+                                    <TextBlock Text="专属隔离区" TextTrimming="CharacterEllipsis" />
                                 </StackPanel>
-                                <Border x:Name="SidebarQuarantineBadge" DockPanel.Dock="Right" Background="{DynamicResource DangerButtonBgBrush}" CornerRadius="9" Padding="6,1" VerticalAlignment="Center" Visibility="Collapsed">
+                                <Border x:Name="SidebarQuarantineBadge" Grid.Column="1" Background="{DynamicResource DangerButtonBgBrush}" CornerRadius="9" Padding="6,1" Margin="6,0,0,0" VerticalAlignment="Center" Visibility="Collapsed">
                                     <TextBlock x:Name="SidebarQuarantineCount" Text="0" FontSize="11" FontWeight="Bold" Foreground="White" />
                                 </Border>
-                            </DockPanel>
+                            </Grid>
                         </RadioButton>
                     </StackPanel>
                 </ScrollViewer>

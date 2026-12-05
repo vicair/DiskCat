@@ -299,6 +299,8 @@ public partial class MainWindow : Window
 
     private void ElevateButton_Click(object sender, RoutedEventArgs e)
     {
+        if (!EnsureNoActiveTransaction("以管理员重启")) return;
+
         var app = Application.Current as App;
         try
         {
