@@ -8,8 +8,8 @@
 ## 1. 基本信息
 
 - **最后更新**：`2026-12-06`
-- **当前阶段**：`QA Round 1 + Round 2 全部勾选缺陷已闭环修复（14/14 回归全绿，将基于本提交重打最终双形态产物并完成隔离冒烟）`
-- **当前版本 / 分支**：`v1.0.0 / fix/qa-round1-hardening`
+- **当前阶段**：`QA Round 1 + Round 2 已全部复验签收并合并至 main，最终双形态发布产物已就绪（待推送 main、观察 CI 全绿并发布 v1.0.0 GitHub Release）`
+- **当前版本 / 分支**：`v1.0.0 / main`
 - **目标平台与运行环境**：`Windows 10 (1809+) / Windows 11 x64（C# / .NET 11.0 WPF，零外部 NuGet 依赖；本机 SDK 11.0.100）`
 
 ---
@@ -37,8 +37,8 @@
 
 - **编译检查**：`2026-12-06 实测通过 — dotnet build src/DiskCat.slnx -c Release -warnaserror（0 Error / 0 Warning）`
 - **自动化测试**：`2026-12-06 实测通过 — DiskCat.Tests.exe 14 / 14 PASSED（普通 Windows 权限真实 NTFS 沙盒，含 QA Round 1 #1–#6 与 Round 2 \\?\ / \\.\ 护栏回归，宿主机 C:\ 根零 .DiskCat_Quarantine 泄漏）`
-- **独立验收状态**：`Round 1（#1–#6）与 Round 2（R2-1 至 R2-5 + ElevateButton 加固）已全部修复闭环，按先提交后重打顺序产出最终双形态发布包供签收`
-- **最近发布产物**：`暂无 GitHub Release（基于本提交由 src/build-release.ps1 -Mode All -RunTests 产出 src/publish/ 与 src/publish-standalone/DiskCat.exe，已被 .gitignore 忽略）`
+- **独立验收状态**：`✅ Round 1（#1–#6）与 Round 2（R2-1 至 R2-5 + ElevateButton 加固）已全部独立复验签收并快进合并至 main`
+- **最近发布产物**：`暂无 GitHub Release（基于 main 最新提交由 src/build-release.ps1 -Mode All -RunTests 产出 src/publish/ 与 src/publish-standalone/DiskCat.exe，已完成独立隔离冒烟，产物已被 .gitignore 忽略）`
 
 ---
 
@@ -61,7 +61,8 @@
 - [x] **#6 [P2] 存储容错增强**：`LoadRules` 损坏前备份 `rules.json.corrupt.<时间戳>` 并写 Warning 审计日志；`LoadAuditLogs` 异常捕获下沉至逐行反序列化。
 
 ### P0 / P1（优先阻塞项）
-- [ ] 将 `fix/qa-round1-hardening` 推送并在 QA 最终签收后合并至 `main`，确认 GitHub Actions CI（14 项 E2E）全绿。
+- [x] 将 `fix/qa-round1-hardening` 在 QA 最终签收后快进合并至本地 `main`。
+- [ ] 将本地 `main` 推送至 `origin/main`，确认 GitHub Actions CI（14 项 E2E）全绿。
 
 ### P2 / P3（体验打磨与后续迭代）
 - [ ] 合并后产出 `v1.0.0` 单文件绿色版并创建首个 GitHub Release。
@@ -74,8 +75,8 @@
 ## 5. 下一会话接手建议
 
 1. **优先推进**：
-   - 推送 `fix/qa-round1-hardening` 分支并完成 QA 最终复验签收（核对 `ProductVersion` 哈希与 `HEAD` 一致、隔离空目录单文件冒烟及 1020×680 侧边栏角标视觉）；
-   - 签收后通过 PR 合并至 `main` 并发布 `v1.0.0` GitHub Release。
+   - 推送本地 `main`（`git push origin main`）并确认 GitHub Actions CI（14 项 E2E）全绿；
+   - 基于最新 `src/publish-standalone/DiskCat.exe` 创建 `v1.0.0` GitHub Release（`gh release create v1.0.0 .\src\publish-standalone\DiskCat.exe --generate-notes`），并按需清理已合并分支 `fix/qa-round1-hardening`。
 2. **特别注意（防踩坑）**：
    - **受限终端沙盒**：`dotnet build` 须按 `AGENTS.md` 修正案 `A2` 禁用 Telemetry、MSBuild Server 与 SharedCompilation 并重定向 NuGet/AppData；`DiskCat.Tests` 中的第 2、5、11 项测试会创建 NTFS Junction，受限沙盒下会触发 `Win32=5`，完整 14/14 回归须在非沙盒普通 Windows 权限下执行。
    - **单文件打包**：切勿移除 `DiskCat.App.csproj` 中 `PublishSingleFile=true` 对应的 `IncludeAllContentForSelfExtract=true`，否则 `.NET 11` WPF 混合程序集 `DirectWriteForwarder.dll` 会在跨机启动时抛出 `BadImageFormatException`。
