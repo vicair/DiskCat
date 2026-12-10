@@ -7,7 +7,7 @@
 ## 一、开场接手步骤
 
 1. 先完整阅读根目录 [AGENTS.md](../AGENTS.md) 与 [docs/HANDOFF.md](../docs/HANDOFF.md)（如有需要再查阅 [docs/DECISIONS.md](../docs/DECISIONS.md)）。
-2. 检查当前 Git 状态与分支（`git status` / `git branch`）；若当前在 `main` 且本次改动非微小文档修补，先切出语义化功能/修复分支（如 `feat/...` 或 `fix/...`）。
+2. 检查当前 Git 状态与分支（`git status` / `git branch`）：若席位 1 已从 `main` 切出 `feat/<功能名>` 并提交已拍板的 `docs/specs/<功能名>.md`，**直接在同一分支续写**；若未走席位 1 且当前在 `main`（非微小文档修补），先切出语义化功能/修复分支（如 `feat/...` 或 `fix/...`）。
 3. 若存在对应规格文档 `docs/specs/<功能名>.md`，严格按 Spec 契约与 **`Core → UI → Tests`** 顺序分切片实现；动手改代码前先列出清晰的实现与验证计划，关键歧义按 `R1` 先确认再编码。
 4. 若启用子 Agent 并行开发，热点文件（`src/DiskCat.App/MainWindow.xaml`、`MainWindow.xaml.cs` 及其分部类、`src/DiskCat.Tests/Program.cs`、`src/DiskCat.Core/Models/AppModels.cs`）**严禁并行写**，统一由主开发会话集中接线。
 

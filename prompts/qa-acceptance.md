@@ -27,7 +27,7 @@
 ### Mode B：二轮复验（QA Round 2 · 收敛签收 · 席位 4）
 - **定位**：一轮勾选缺陷经席位 2 回炉修复后的**只读收敛复验 + 签收后发版**。
 - **收敛边界**：仅验证 ① 一轮开发者勾选项是否全部闭环、② 新增回归测试是否真实有效、③ 最新 Diff 是否引入新回归或安全回退；**禁止无边界发散挑起未勾选的新风格/远期优化问题**（新发现 P0/P1 阻断回归除外）。
-- **发版解锁门禁**：仅当开发者在复验汇报后明确确认 **「签收通过」**，才解锁按 [@prompts/github-ops.md](./github-ops.md)（场景 D）在干净 `HEAD` 打单文件包、合并 `main`、打 Tag 并发布 GitHub Release（发版后再交席位 6 [@prompts/post-push-docs.md](./post-push-docs.md) 补齐事实账本）。
+- **发版解锁门禁**：仅当开发者在复验汇报后明确确认 **「签收通过」**，才解锁按 [@prompts/github-ops.md](./github-ops.md)（场景 D）执行：**先合并至 `main` → 在 `main` 干净 `HEAD` 上跑测试并打单文件包 → 在同一 `HEAD` 打 Tag 并发布 Release**（防止 Merge Commit 导致 `ProductVersion` 哈希与 Tag 失配）；发版后再交席位 6 [@prompts/post-push-docs.md](./post-push-docs.md) 补齐事实账本。
 
 ---
 
