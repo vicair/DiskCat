@@ -28,7 +28,7 @@
 - 先在对话中给我看带文件名与行号的审查草稿，我确认后再用 `gh pr review` 发布。
 
 ### 场景 D：打包发版与 GitHub Release
-1. **先合并 `main`，再于干净 `HEAD` 构建**：将已签收分支合并至 `main` 并核对工作区干净（`git status`），再在 `main` 当前 `HEAD` 上执行 `.\src\build-release.ps1 -Mode All -RunTests`（确认 0 Error / 0 Warning、全量测试通过及单文件隔离冒烟正常），防止 Merge Commit 导致产物 `ProductVersion` 哈希与 Tag 失配。
+1. **先 `--no-ff` 合并 `main`，再于干净 `HEAD` 构建**：使用 **`git merge --no-ff <分支名>`**（或在 GitHub PR 选 `Create a merge commit`）将已签收的功能分支合并至 `main`，以在分支拓扑图（如 Le Git Graph / Fork）中永久保留“分叉开发 → 合并回归 `main`”的清晰弧线；随后核对工作区干净（`git status`），再在 `main` 当前 `HEAD` 上执行 `.\src\build-release.ps1 -Mode All -RunTests`（确认 0 Error / 0 Warning、全量测试通过及单文件隔离冒烟正常），防止 Merge Commit 导致产物 `ProductVersion` 哈希与 Tag 失配。
 2. 检查最新 Tag（`git tag --sort=-v:refname | head -n 5` 或 PowerShell `Select-Object -First 5`），按语义化版本建议新版本号（如 `v1.1.0`）。
 3. 汇总自上一版本以来的提交，生成结构化中文/双语 Release Notes 草稿（附单文件体积与 `SHA-256`）。
 4. 经我确认后，在**同一 `main` `HEAD`** 执行打 Tag、推送以及 `gh release create <tag> <构建产物路径> --title "..." --notes-file ...`，将大体积二进制作为 Release 附件分发而非提交进 Git。

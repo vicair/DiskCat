@@ -68,6 +68,13 @@
 ### P0 / P1（优先阻塞项）
 - 无（`v1.0.0` 已全部闭环并发布；已合并旧分支 `fix/qa-round1-hardening` 已清理）。
 
+### v1.1 规划待办（已确认需求，暂未开工；汇总 Issue：[#1](https://github.com/vicair/DiskCat/issues/1)）
+- [ ] **命中路径与明细透明化**：「常见垃圾清理」与「开发与 AI 缓存」点击某条规则后，下方展示完整命中路径/文件明细，并支持一键在资源管理器定位。
+- [ ] **一键取消全选**：「常见垃圾清理」与「开发与 AI 缓存」顶部工具栏补充「取消全选」快捷按钮。
+- [ ] **隔离区资源管理器定位**：「专属隔离区」增加在资源管理器中查看实际位置的能力（查看隔离区实体文件 / 定位原目录）。
+- [ ] **QQ / 微信迁移路径自动识别**：保持现有规则不拆分，自动读取 `UserDataInfo.ini`（QQ）与微信配置/注册表的自定义迁移路径，继续硬保护核心聊天数据库。
+- [ ] **无损搬家目标盘防呆**：默认目标盘仅选本地固定磁盘（优先 NTFS，避开 U 盘/移动硬盘与不存在的 `D:\`），搬家前校验目标盘存在性与类型。
+
 ### P2 / P3（体验打磨与后续迭代）
 - [x] 产出 `v1.0.0` 单文件绿色版并创建首个 GitHub Release（`v1.0.0`）。
 - [ ] 规则库持续扩充（国产常用软件、游戏启动器着色器、更多 AI 工具缓存）。
@@ -79,7 +86,7 @@
 ## 5. 下一会话接手建议
 
 1. **优先推进（按 7 席工作流起手）**：
-   - `v1.0.0` 已稳定发版且 7 席协作剧本已落地；后续中大型新功能（如陌生大目录中文说明库、定期静默快照、`quarantine.json` 损坏备份容错等）**优先按 [prompts/README.md](../prompts/README.md) 从席位 1（[@prompts/feature-spec.md](../prompts/feature-spec.md)）起手**，从 `main` 切出 `feat/<主题>` 先完成方案 Spec 与摸底，再移交席位 2（[@prompts/dev-session.md](../prompts/dev-session.md)）实现；轻量清理规则扩充（国产常用软件/游戏/AI 工具缓存规则）或单文件微调可按弹性规则缩减为 2–3 席（`Dev → 单轮 QA → Docs Sync`）。
+   - `v1.0.0` 已稳定发版且 7 席协作剧本已落地；下一阶段优先推进上述 **5 项 v1.1 已确认需求**（命中路径与明细透明化、一键取消全选、隔离区资源管理器定位、QQ / 微信迁移路径自动识别、无损搬家目标盘防呆；详见汇总 Issue [#1](https://github.com/vicair/DiskCat/issues/1)）。涉及跨模块、护栏或 UI 交互调整的中大型需求（含上述 v1.1 需求及后续陌生大目录中文说明库、定期静默快照、`quarantine.json` 损坏备份容错等）**优先按 [prompts/README.md](../prompts/README.md) 从席位 1（[@prompts/feature-spec.md](../prompts/feature-spec.md)）起手**，从 `main` 切出 `feat/<主题>` 先完成方案 Spec 与摸底，再移交席位 2（[@prompts/dev-session.md](../prompts/dev-session.md)）实现；轻量清理规则扩充（国产常用软件/游戏/AI 工具缓存规则）或单文件微调可按弹性规则缩减为 2–3 席（`Dev → 单轮 QA → Docs Sync`）。
 2. **特别注意（防踩坑）**：
    - **受限终端沙盒**：`dotnet build` 须按 `AGENTS.md` 修正案 `A2` 禁用 Telemetry、MSBuild Server 与 SharedCompilation 并重定向 NuGet/AppData；`DiskCat.Tests` 中的第 2、5、11 项测试会创建 NTFS Junction，受限沙盒下会触发 `Win32=5`，完整 14/14 回归须在非沙盒普通 Windows 权限下执行。
    - **单文件打包**：切勿移除 `DiskCat.App.csproj` 中 `PublishSingleFile=true` 对应的 `IncludeAllContentForSelfExtract=true`，否则 `.NET 11` WPF 混合程序集 `DirectWriteForwarder.dll` 会在跨机启动时抛出 `BadImageFormatException`。
