@@ -12,7 +12,7 @@
 - **一句话定位**：面向 Windows 10/11 x64 的原生轻量仪表盘磁盘管家（隔离区优先安全清理、空间分析、C 盘无损搬家、体积快照对比与精确查重）
 - **核心技术栈**：`C# / .NET 11.0 (net11.0-windows)` 纯 WPF + Win32 P/Invoke（**零外部 NuGet 依赖**）
 - **源码边界**：全部纯项目代码、解决方案与发布脚本均收拢于 `src/`（与根目录 AI 协作规范及文档物理隔离）
-- **文档导航**：交接进度 [docs/HANDOFF.md](./docs/HANDOFF.md)（新会话必读） · 验收清单 [docs/ACCEPTANCE_CHECKLIST.md](./docs/ACCEPTANCE_CHECKLIST.md) · 架构决策 [docs/DECISIONS.md](./docs/DECISIONS.md) · 角色剧本 [prompts/](./prompts)
+- **文档导航**：交接进度 [docs/HANDOFF.md](./docs/HANDOFF.md)（新会话必读） · 验收清单 [docs/ACCEPTANCE_CHECKLIST.md](./docs/ACCEPTANCE_CHECKLIST.md) · 架构决策 [docs/DECISIONS.md](./docs/DECISIONS.md) · 角色剧本 [prompts/README.md](./prompts/README.md)
 
 ---
 

@@ -53,7 +53,7 @@ DiskCat/
 │   ├── build-release.ps1       # 一键构建与双形态打包脚本
 │   └── NuGet.config            # NuGet 源配置
 ├── docs/                       # 交接状态、架构决策与通用验收清单
-├── prompts/                    # 开发会话、独立验收与仓库维护剧本
+├── prompts/                    # 7 席协作工作流与角色剧本索引（详见 prompts/README.md）
 └── AGENTS.md                   # 项目协作与质量总规（Single Source of Truth）
 ```
 
@@ -85,13 +85,13 @@ gh release create v1.0.0 .\src\publish-standalone\DiskCat.exe --generate-notes
 
 ## AI 辅助开发与协作说明
 
-本仓库采用**规范入仓 + 独立验收**的协作工作流：
+本仓库采用**规范入仓 + 7 席分离协作与独立验收**的协作工作流：
 
 - **通用开发规范**：[AGENTS.md](./AGENTS.md)（同时被 `CLAUDE.md`、`GEMINI.md` 与 `.github/copilot-instructions.md` 引用）
 - **当前状态与交接**：[docs/HANDOFF.md](./docs/HANDOFF.md)
 - **关键架构决策**：[docs/DECISIONS.md](./docs/DECISIONS.md)
 - **软件验收清单**：[docs/ACCEPTANCE_CHECKLIST.md](./docs/ACCEPTANCE_CHECKLIST.md)
-- **可复用 Agent 剧本**：[prompts/](./prompts)（包含开发会话、独立验收会话、GitHub 维护指令）
+- **可复用 Agent 剧本（7 席总览入口）**：[prompts/README.md](./prompts/README.md)（涵盖功能计划 Spec、编码实现、一轮/二轮独立验收、GitHub 发版、推后文档同步与仓内规范治理）
 
 欢迎通过 Issue 反馈 Bug 或提出建议，提交 PR 前请先确认本地构建与 14 项 E2E 测试全部通过，并勾选 PR 模板检查项。
 
