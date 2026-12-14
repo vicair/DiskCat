@@ -4,9 +4,11 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Media3D;
 using DiskCat.App.Controls;
 using DiskCat.App.Helpers;
 using DiskCat.App.ViewModels;
@@ -58,7 +60,8 @@ public partial class MainWindow : Window
         ("C 盘大目录无损搬家", "5 步事务化复制校验并建立 NTFS Junction 联接，旧目录归档隔离区，支持一键搬回"),
         ("体积快照对比", "记录历史目录体积快照，一键对比精准揪出最近偷偷暴涨的文件夹"),
         ("重复文件清理", "三级漏斗极速查重（大小 → 首尾哈希 → 全量 SHA-256），按策略保留并隔离副本"),
-        ("专属隔离区与审计日志", "所有清理动作均在此安全暂存，确认不影响软件运行后再手动彻底释放空间")
+        ("专属隔离区与审计日志", "所有清理动作均在此安全暂存，确认不影响软件运行后再手动彻底释放空间"),
+        ("命中路径明细", "逐条核对清理规则实际命中的目录与文件，支持在资源管理器中直接定位")
     ];
 
     public MainWindow()
@@ -88,7 +91,8 @@ public partial class MainWindow : Window
             SnapshotDiffGrid,
             DupGrid,
             QuarantineGrid,
-            AuditLogGrid);
+            AuditLogGrid,
+            RulePathsGrid);
 
         WireTreemapEvents();
         SourceInitialized += (_, _) =>
@@ -227,8 +231,8 @@ public partial class MainWindow : Window
     private void SwitchPage(int index)
     {
         _gridHoverTip.Hide();
-        UIElement[] views = [ViewDashboard, ViewSpace, ViewJunk, ViewDevAi, ViewMover, ViewSnapshot, ViewDuplicate, ViewQuarantine];
-        RadioButton[] navs = [NavDashboard, NavSpace, NavJunk, NavDevAi, NavMover, NavSnapshot, NavDuplicate, NavQuarantine];
+        UIElement[] views = [ViewDashboard, ViewSpace, ViewJunk, ViewDevAi, ViewMover, ViewSnapshot, ViewDuplicate, ViewQuarantine, ViewRulePaths];
+        RadioButton[] navs = [NavDashboard, NavSpace, NavJunk, NavDevAi, NavMover, NavSnapshot, NavDuplicate, NavQuarantine, NavRulePaths];
 
         for (int i = 0; i < views.Length; i++)
             views[i].Visibility = i == index ? Visibility.Visible : Visibility.Collapsed;
@@ -913,9 +917,97 @@ public partial class MainWindow : Window
         QuarantineSearchBox.IsEnabled = enabled;
         QuarantineSelectAllBtn.IsEnabled = enabled;
         QuarantineRestoreBtn.IsEnabled = enabled;
+        QuarantineOpenVaultBtn.IsEnabled = enabled;
+        QuarantineOpenOriginalBtn.IsEnabled = enabled;
         QuarantinePurgeExpiredBtn.IsEnabled = enabled;
         QuarantinePurgeSelectedBtn.IsEnabled = enabled;
         QuarantinePurgeAllBtn.IsEnabled = enabled;
+    }
+
+    private void DataGrid_PreviewMouseRightButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is not DataGrid grid) return;
+        var row = FindAncestorDataGridRow(e.OriginalSource as DependencyObject);
+        if (row is null || row.Item is null) return;
+
+        if (grid.SelectionMode != DataGridSelectionMode.Single)
+            grid.SelectedItems.Clear();
+
+        grid.SelectedItem = row.Item;
+        grid.CurrentItem = row.Item;
+        row.IsSelected = true;
+        row.Focus();
+    }
+
+    private static DataGridRow? FindAncestorDataGridRow(DependencyObject? source)
+    {
+        var cur = source;
+        while (cur is not null)
+        {
+            if (cur is DataGridRow row) return row;
+            if (cur is DataGridColumnHeader or ScrollBar or DataGrid) return null;
+
+            cur = cur is Visual or Visual3D
+                ? VisualTreeHelper.GetParent(cur)
+                : LogicalTreeHelper.GetParent(cur);
+        }
+        return null;
+    }
+
+    private void QuarantineOpenVault_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isQuarantineBusy) return;
+        if (QuarantineGrid.SelectedItem is not QuarantineRow row)
+        {
+            MessageBox.Show("请先在隔离区列表中左键或右键选中一条记录，再点击「查看隔离区实体」。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        var status = Win32Native.TryOpenInExplorer(row.QuarantinePath, fallbackToExistingAncestor: false, out _);
+        if (status == ExplorerLocateStatus.NotFound)
+        {
+            MessageBox.Show(
+                $"未找到隔离区实体文件或目录（可能已被外部移动、删除，或所在磁盘未就绪）：\n\n{row.QuarantinePath}",
+                "定位隔离区实体失败",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+        }
+        else if (status == ExplorerLocateStatus.Failed)
+        {
+            MessageBox.Show(
+                $"无法启动资源管理器打开以下隔离区实体：\n\n{row.QuarantinePath}",
+                "打开资源管理器失败",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+        }
+    }
+
+    private void QuarantineOpenOriginal_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isQuarantineBusy) return;
+        if (QuarantineGrid.SelectedItem is not QuarantineRow row)
+        {
+            MessageBox.Show("请先在隔离区列表中左键或右键选中一条记录，再点击「定位原目录」。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        var status = Win32Native.TryOpenInExplorer(row.OriginalPath, fallbackToExistingAncestor: true, out var resolvedPath);
+        if (status == ExplorerLocateStatus.NotFound)
+        {
+            MessageBox.Show(
+                $"原路径及其所有上级目录均不存在（对应磁盘或目录可能已移除）：\n\n{row.OriginalPath}",
+                "定位原目录失败",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+        }
+        else if (status == ExplorerLocateStatus.Failed)
+        {
+            MessageBox.Show(
+                $"无法启动资源管理器打开以下路径：\n\n{resolvedPath ?? row.OriginalPath}",
+                "打开资源管理器失败",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+        }
     }
 
     private void QuarantineSearchBox_TextChanged(object sender, TextChangedEventArgs e) => ApplyQuarantineFilter();

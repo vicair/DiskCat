@@ -110,6 +110,12 @@
                                 </Border>
                             </Grid>
                         </RadioButton>
+                        <RadioButton x:Name="NavRulePaths" Style="{StaticResource NavButtonStyle}" Checked="Nav_Checked" Tag="8">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="🔎" Margin="0,0,10,0" />
+                                <TextBlock Text="命中路径明细" />
+                            </StackPanel>
+                        </RadioButton>
                     </StackPanel>
                 </ScrollViewer>
             </DockPanel>
@@ -401,18 +407,20 @@
                 <Border Grid.Row="0" Style="{StaticResource CardBorderStyle}" Padding="14,12" Margin="0,0,0,12">
                     <StackPanel>
                         <WrapPanel>
-                            <Button x:Name="JunkScanBtn" Content="🔍 扫描系统 / 浏览器 / 聊天软件缓存" Style="{StaticResource PrimaryButtonStyle}" Margin="0,0,8,0" Click="JunkScan_Click" />
-                            <Button Content="勾选全部安全项" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,8,0" Click="JunkSelectSafe_Click" />
-                            <Button Content="✏️ 编辑规则 (rules.json)" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,8,0" Click="EditRulesJson_Click" />
-                            <Button Content="恢复默认规则" Style="{StaticResource SecondaryButtonStyle}" Click="ResetRulesJson_Click" />
+                            <Button x:Name="JunkScanBtn" Content="🔍 扫描系统 / 浏览器 / 聊天软件缓存" Style="{StaticResource PrimaryButtonStyle}" Margin="0,0,8,6" Click="JunkScan_Click" />
+                            <Button x:Name="JunkSelectSafeBtn" Content="勾选全部安全项" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,8,6" Click="JunkSelectSafe_Click" />
+                            <Button x:Name="JunkDeselectAllBtn" Content="取消全选" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,8,6" Click="JunkDeselectAll_Click" />
+                            <Button x:Name="JunkViewPathsBtn" Content="📂 查看命中路径" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,8,6" Click="JunkViewPaths_Click" />
+                            <Button x:Name="JunkEditRulesBtn" Content="✏️ 编辑规则 (rules.json)" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,8,6" Click="EditRulesJson_Click" />
+                            <Button x:Name="JunkResetRulesBtn" Content="恢复默认规则" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,0,6" Click="ResetRulesJson_Click" />
                         </WrapPanel>
-                        <TextBlock x:Name="JunkStatusText" Text="严格避开系统核心与微信/QQ聊天数据库本体" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,8,0,0" TextTrimming="CharacterEllipsis" />
+                        <TextBlock x:Name="JunkStatusText" Text="严格避开系统核心与微信/QQ聊天数据库本体" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis" />
                         <ProgressBar x:Name="JunkProgressBar" Margin="0,6,0,0" IsIndeterminate="True" Visibility="Collapsed" />
                     </StackPanel>
                 </Border>
 
                 <Border Grid.Row="1" Style="{StaticResource CardBorderStyle}" Padding="10">
-                    <DataGrid x:Name="JunkGrid">
+                    <DataGrid x:Name="JunkGrid" PreviewMouseRightButtonDown="DataGrid_PreviewMouseRightButtonDown">
                         <DataGrid.Columns>
                             <DataGridTemplateColumn Header="勾选" Width="50" SortMemberPath="IsSelected">
                                 <DataGridTemplateColumn.CellTemplate>
@@ -465,23 +473,19 @@
 
                 <Border Grid.Row="0" Style="{StaticResource CardBorderStyle}" Padding="14,12" Margin="0,0,0,12">
                     <StackPanel>
-                        <Grid>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto" />
-                                <ColumnDefinition Width="*" />
-                            </Grid.ColumnDefinitions>
-                            <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                                <Button x:Name="DevAiScanBtn" Content="🤖 扫描开发包缓存 / AI 模型 / IDE 与 WSL" Style="{StaticResource PrimaryButtonStyle}" Margin="0,0,10,0" Click="DevAiScan_Click" />
-                                <Button Content="仅勾选安全缓存" Style="{StaticResource SecondaryButtonStyle}" Click="DevAiSelectSafe_Click" />
-                            </StackPanel>
-                            <TextBlock Grid.Column="1" x:Name="DevAiStatusText" Text="覆盖 pip/uv/conda/npm/NuGet/Cargo/HuggingFace/Ollama/VS Code/Cursor" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="14,0,0,0" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
-                        </Grid>
-                        <ProgressBar x:Name="DevAiProgressBar" Margin="0,8,0,0" IsIndeterminate="True" Visibility="Collapsed" />
+                        <WrapPanel>
+                            <Button x:Name="DevAiScanBtn" Content="🤖 扫描开发包缓存 / AI 模型 / IDE 与 WSL" Style="{StaticResource PrimaryButtonStyle}" Margin="0,0,8,6" Click="DevAiScan_Click" />
+                            <Button x:Name="DevAiSelectSafeBtn" Content="仅勾选安全缓存" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,8,6" Click="DevAiSelectSafe_Click" />
+                            <Button x:Name="DevAiDeselectAllBtn" Content="取消全选" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,8,6" Click="DevAiDeselectAll_Click" />
+                            <Button x:Name="DevAiViewPathsBtn" Content="📂 查看命中路径" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,0,6" Click="DevAiViewPaths_Click" />
+                        </WrapPanel>
+                        <TextBlock x:Name="DevAiStatusText" Text="覆盖 pip/uv/conda/npm/NuGet/Cargo/HuggingFace/Ollama/VS Code/Cursor" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
+                        <ProgressBar x:Name="DevAiProgressBar" Margin="0,6,0,0" IsIndeterminate="True" Visibility="Collapsed" />
                     </StackPanel>
                 </Border>
 
                 <Border Grid.Row="1" Style="{StaticResource CardBorderStyle}" Padding="10">
-                    <DataGrid x:Name="DevAiGrid">
+                    <DataGrid x:Name="DevAiGrid" PreviewMouseRightButtonDown="DataGrid_PreviewMouseRightButtonDown">
                         <DataGrid.Columns>
                             <DataGridTemplateColumn Header="勾选" Width="50" SortMemberPath="IsSelected">
                                 <DataGridTemplateColumn.CellTemplate>
@@ -865,19 +869,21 @@
                                         <TextBlock Grid.Column="1" x:Name="QuarantineHeaderInfo" Text="隔离区为空" VerticalAlignment="Center" FontWeight="SemiBold" Margin="14,0,0,0" TextTrimming="CharacterEllipsis" />
                                     </Grid>
                                     <WrapPanel Margin="0,10,0,0">
-                                        <Button x:Name="QuarantineSelectAllBtn" Content="全选可见项" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,8,0" Click="QuarantineSelectAll_Click" />
-                                        <Button x:Name="QuarantineRestoreBtn" Content="↩️ 还原选中项" Style="{StaticResource PrimaryButtonStyle}" Margin="0,0,8,0" Click="QuarantineRestore_Click" />
-                                        <Button x:Name="QuarantinePurgeExpiredBtn" Content="清空超 7 天项" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,8,0" Click="QuarantinePurgeExpired_Click" />
-                                        <Button x:Name="QuarantinePurgeSelectedBtn" Content="🔥 彻底删除选中" Style="{StaticResource DangerButtonStyle}" Margin="0,0,8,0" Click="QuarantinePurgeSelected_Click" />
-                                        <Button x:Name="QuarantinePurgeAllBtn" Content="清空全部隔离区" Style="{StaticResource SecondaryButtonStyle}" Click="QuarantinePurgeAll_Click" />
-                                        <Button x:Name="QuarantineCancelBtn" Content="⏹ 停止" Style="{StaticResource DangerButtonStyle}" Padding="12,7" Margin="8,0,0,0" Visibility="Collapsed" Click="QuarantineCancel_Click" />
+                                        <Button x:Name="QuarantineSelectAllBtn" Content="全选可见项" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,8,6" Click="QuarantineSelectAll_Click" />
+                                        <Button x:Name="QuarantineRestoreBtn" Content="↩️ 还原选中项" Style="{StaticResource PrimaryButtonStyle}" Margin="0,0,8,6" Click="QuarantineRestore_Click" />
+                                        <Button x:Name="QuarantineOpenVaultBtn" Content="📂 查看隔离区实体" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,8,6" Click="QuarantineOpenVault_Click" />
+                                        <Button x:Name="QuarantineOpenOriginalBtn" Content="📁 定位原目录" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,8,6" Click="QuarantineOpenOriginal_Click" />
+                                        <Button x:Name="QuarantinePurgeExpiredBtn" Content="清空超 7 天项" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,8,6" Click="QuarantinePurgeExpired_Click" />
+                                        <Button x:Name="QuarantinePurgeSelectedBtn" Content="🔥 彻底删除选中" Style="{StaticResource DangerButtonStyle}" Margin="0,0,8,6" Click="QuarantinePurgeSelected_Click" />
+                                        <Button x:Name="QuarantinePurgeAllBtn" Content="清空全部隔离区" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,8,6" Click="QuarantinePurgeAll_Click" />
+                                        <Button x:Name="QuarantineCancelBtn" Content="⏹ 停止" Style="{StaticResource DangerButtonStyle}" Padding="12,7" Margin="0,0,0,6" Visibility="Collapsed" Click="QuarantineCancel_Click" />
                                     </WrapPanel>
-                                    <ProgressBar x:Name="QuarantineProgressBar" Margin="0,8,0,0" IsIndeterminate="True" Visibility="Collapsed" />
+                                    <ProgressBar x:Name="QuarantineProgressBar" Margin="0,4,0,0" IsIndeterminate="True" Visibility="Collapsed" />
                                 </StackPanel>
                             </Border>
 
                             <Border Grid.Row="1" Style="{StaticResource CardBorderStyle}" Padding="10">
-                                <DataGrid x:Name="QuarantineGrid">
+                                <DataGrid x:Name="QuarantineGrid" PreviewMouseRightButtonDown="DataGrid_PreviewMouseRightButtonDown">
                                     <DataGrid.Columns>
                                         <DataGridTemplateColumn Header="勾选" Width="50" SortMemberPath="IsSelected">
                                             <DataGridTemplateColumn.CellTemplate>
@@ -915,6 +921,47 @@
                         </Border>
                     </TabItem>
                 </TabControl>
+            </Grid>
+
+            <!-- ================= VIEW 8: RULE MATCHED PATHS ================= -->
+            <Grid x:Name="ViewRulePaths" Grid.Row="1" Margin="20,16" Visibility="Collapsed">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+
+                <Border Grid.Row="0" Style="{StaticResource CardBorderStyle}" Padding="14,12" Margin="0,0,0,12">
+                    <StackPanel>
+                        <WrapPanel>
+                            <Button x:Name="RulePathsBackBtn" Content="⬅ 返回" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,8,6" ToolTip="返回来源清理页" Click="RulePathsBack_Click" />
+                            <Button x:Name="RulePathsOpenBtn" Content="📂 查看完整路径" Style="{StaticResource PrimaryButtonStyle}" Margin="0,0,0,6" IsEnabled="False" Click="RulePathsOpen_Click" />
+                        </WrapPanel>
+                        <TextBlock x:Name="RulePathsHeaderText" Text="尚未选择清理规则" FontSize="13.5" FontWeight="SemiBold" Margin="0,2,0,0" TextTrimming="CharacterEllipsis" />
+                        <TextBlock x:Name="RulePathsDetailText" Text="请先在「常见垃圾清理」或「开发与 AI 专清」完成扫描，左键或右键选中一条规则后点击顶部「📂 查看命中路径」。" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,4,0,0" TextWrapping="Wrap" />
+                    </StackPanel>
+                </Border>
+
+                <Border Grid.Row="1" Style="{StaticResource CardBorderStyle}" Padding="10">
+                    <Grid>
+                        <DataGrid x:Name="RulePathsGrid" IsReadOnly="True" Visibility="Collapsed" PreviewMouseRightButtonDown="DataGrid_PreviewMouseRightButtonDown" SelectionChanged="RulePathsGrid_SelectionChanged">
+                            <DataGrid.Columns>
+                                <DataGridTextColumn Header="" Binding="{Binding Icon}" SortMemberPath="IsDirectorySort" Width="34" />
+                                <DataGridTextColumn Header="类型" Binding="{Binding TypeText}" SortMemberPath="IsDirectorySort" Width="72" />
+                                <DataGridTextColumn Header="完整路径" Binding="{Binding FullPath}" SortMemberPath="FullPath" Width="560" />
+                                <DataGridTextColumn Header="占用体积" Binding="{Binding SizeText}" SortMemberPath="SizeBytes" Width="110" />
+                                <DataGridTextColumn Header="条目数" Binding="{Binding ItemCountText}" SortMemberPath="ItemCount" Width="96" />
+                            </DataGrid.Columns>
+                        </DataGrid>
+
+                        <Border x:Name="RulePathsEmptyState" Background="{DynamicResource CardBgBrush}" Padding="28" Visibility="Visible">
+                            <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" MaxWidth="520">
+                                <TextBlock Text="🔎" FontSize="30" HorizontalAlignment="Center" Margin="0,0,0,8" />
+                                <TextBlock x:Name="RulePathsEmptyTitle" Text="暂未加载命中路径明细" FontSize="15" FontWeight="SemiBold" HorizontalAlignment="Center" TextAlignment="Center" />
+                                <TextBlock x:Name="RulePathsEmptySubtitle" Text="请前往「常见垃圾清理」或「开发与 AI 专清」完成扫描，左键或右键选中任意规则后点击顶部「📂 查看命中路径」。" FontSize="12.5" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" TextAlignment="Center" Margin="0,8,0,0" />
+                            </StackPanel>
+                        </Border>
+                    </Grid>
+                </Border>
             </Grid>
         </Grid>
     </Grid>

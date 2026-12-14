@@ -118,6 +118,7 @@ public sealed class RuleScanMatch
     public CleanupRule Rule { get; set; } = new();
     public List<string> MatchedPaths { get; set; } = [];
     public Dictionary<string, long> PathSizes { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, int> PathItemCounts { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public long TotalBytes { get; set; }
     public int ItemCount { get; set; }
     public bool IsSelected { get; set; }

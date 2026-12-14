@@ -1,5 +1,7 @@
 using System.Diagnostics;
+using System.IO;
 using System.Windows;
+using System.Windows.Controls;
 using DiskCat.App.Helpers;
 using DiskCat.App.ViewModels;
 using DiskCat.Core.Models;
@@ -28,6 +30,32 @@ public partial class MainWindow
     private bool _isDevAiBusy;
     private CancellationTokenSource? _junkCts;
     private CancellationTokenSource? _devAiCts;
+    private int _rulePathsSourcePageIndex = 2;
+    private bool _hasRulePathsSource;
+    private string? _activeRulePathsRuleId;
+    private List<RuleMatchedPathRow> _rulePathRows = [];
+
+    private void SetJunkControlsEnabled(bool enabled)
+    {
+        JunkScanBtn.IsEnabled = enabled;
+        JunkSelectSafeBtn.IsEnabled = enabled;
+        JunkDeselectAllBtn.IsEnabled = enabled;
+        JunkViewPathsBtn.IsEnabled = enabled;
+        JunkEditRulesBtn.IsEnabled = enabled;
+        JunkResetRulesBtn.IsEnabled = enabled;
+        JunkCleanBtn.IsEnabled = enabled;
+        JunkGrid.IsEnabled = enabled;
+    }
+
+    private void SetDevAiControlsEnabled(bool enabled)
+    {
+        DevAiScanBtn.IsEnabled = enabled;
+        DevAiSelectSafeBtn.IsEnabled = enabled;
+        DevAiDeselectAllBtn.IsEnabled = enabled;
+        DevAiViewPathsBtn.IsEnabled = enabled;
+        DevAiCleanBtn.IsEnabled = enabled;
+        DevAiGrid.IsEnabled = enabled;
+    }
 
     // ==================== GENERAL JUNK CLEANER ====================
 
@@ -42,8 +70,7 @@ public partial class MainWindow
         {
             if (_isJunkBusy) return;
             _isJunkBusy = true;
-            JunkScanBtn.IsEnabled = false;
-            JunkCleanBtn.IsEnabled = false;
+            SetJunkControlsEnabled(false);
             JunkProgressBar.Visibility = Visibility.Visible;
         }
 
@@ -58,6 +85,7 @@ public partial class MainWindow
             long total = matches.Sum(m => m.TotalBytes);
             JunkStatusText.Text = $"扫描完成 · 共发现 {FormatHelper.FormatBytes(total)} 可清理缓存";
             UpdateJunkSummary();
+            SyncRulePathsAfterCleanerScan(sourcePageIndex: 2, _junkRows);
         }
         catch (Exception ex)
         {
@@ -68,8 +96,7 @@ public partial class MainWindow
             if (manageBusyState)
             {
                 _isJunkBusy = false;
-                JunkScanBtn.IsEnabled = true;
-                JunkCleanBtn.IsEnabled = true;
+                SetJunkControlsEnabled(true);
                 JunkProgressBar.Visibility = Visibility.Collapsed;
             }
         }
@@ -77,9 +104,30 @@ public partial class MainWindow
 
     private void JunkSelectSafe_Click(object sender, RoutedEventArgs e)
     {
+        if (_isJunkBusy) return;
         foreach (var r in _junkRows)
             r.IsSelected = r.Match.Rule.Risk == RiskLevel.Safe && r.Match.TotalBytes > 0;
         UpdateJunkSummary();
+    }
+
+    private void JunkDeselectAll_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isJunkBusy || _junkRows.Count == 0) return;
+        foreach (var r in _junkRows)
+            r.IsSelected = false;
+        UpdateJunkSummary();
+    }
+
+    private void JunkViewPaths_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isJunkBusy) return;
+        if (JunkGrid.SelectedItem is not RuleMatchRow row)
+        {
+            MessageBox.Show("请先在规则列表中左键或右键选中一条规则，再点击「查看命中路径」。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        OpenRuleMatchedPathsView(row, sourcePageIndex: 2);
     }
 
     private void JunkRowCheck_Click(object sender, RoutedEventArgs e) => UpdateJunkSummary();
@@ -147,8 +195,7 @@ public partial class MainWindow
         {
             _junkCts?.Dispose();
             _junkCts = new CancellationTokenSource();
-            JunkScanBtn.IsEnabled = false;
-            JunkCleanBtn.IsEnabled = false;
+            SetJunkControlsEnabled(false);
             JunkCancelBtn.Content = "⏹ 停止";
             JunkCancelBtn.IsEnabled = true;
             JunkCancelBtn.Visibility = Visibility.Visible;
@@ -173,8 +220,7 @@ public partial class MainWindow
             _isJunkBusy = false;
             _junkCts?.Dispose();
             _junkCts = null;
-            JunkScanBtn.IsEnabled = true;
-            JunkCleanBtn.IsEnabled = true;
+            SetJunkControlsEnabled(true);
             JunkCancelBtn.Visibility = Visibility.Collapsed;
             JunkProgressBar.Visibility = Visibility.Collapsed;
         }
@@ -193,8 +239,7 @@ public partial class MainWindow
         {
             if (_isDevAiBusy) return;
             _isDevAiBusy = true;
-            DevAiScanBtn.IsEnabled = false;
-            DevAiCleanBtn.IsEnabled = false;
+            SetDevAiControlsEnabled(false);
             DevAiProgressBar.Visibility = Visibility.Visible;
         }
 
@@ -210,6 +255,7 @@ public partial class MainWindow
             long total = matches.Sum(m => m.TotalBytes);
             DevAiStatusText.Text = $"扫描完成 · 共检测到 {FormatHelper.FormatBytes(total)} 开发与 AI 缓存";
             UpdateDevAiSummary();
+            SyncRulePathsAfterCleanerScan(sourcePageIndex: 3, _devAiRows);
         }
         catch (Exception ex)
         {
@@ -220,8 +266,7 @@ public partial class MainWindow
             if (manageBusyState)
             {
                 _isDevAiBusy = false;
-                DevAiScanBtn.IsEnabled = true;
-                DevAiCleanBtn.IsEnabled = true;
+                SetDevAiControlsEnabled(true);
                 DevAiProgressBar.Visibility = Visibility.Collapsed;
             }
         }
@@ -229,9 +274,30 @@ public partial class MainWindow
 
     private void DevAiSelectSafe_Click(object sender, RoutedEventArgs e)
     {
+        if (_isDevAiBusy) return;
         foreach (var r in _devAiRows)
             r.IsSelected = r.Match.Rule.Risk == RiskLevel.Safe && r.Match.TotalBytes > 0;
         UpdateDevAiSummary();
+    }
+
+    private void DevAiDeselectAll_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isDevAiBusy || _devAiRows.Count == 0) return;
+        foreach (var r in _devAiRows)
+            r.IsSelected = false;
+        UpdateDevAiSummary();
+    }
+
+    private void DevAiViewPaths_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isDevAiBusy) return;
+        if (DevAiGrid.SelectedItem is not RuleMatchRow row)
+        {
+            MessageBox.Show("请先在规则列表中左键或右键选中一条规则，再点击「查看命中路径」。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        OpenRuleMatchedPathsView(row, sourcePageIndex: 3);
     }
 
     private void DevAiRowCheck_Click(object sender, RoutedEventArgs e) => UpdateDevAiSummary();
@@ -275,8 +341,7 @@ public partial class MainWindow
         {
             _devAiCts?.Dispose();
             _devAiCts = new CancellationTokenSource();
-            DevAiScanBtn.IsEnabled = false;
-            DevAiCleanBtn.IsEnabled = false;
+            SetDevAiControlsEnabled(false);
             DevAiCancelBtn.Content = "⏹ 停止";
             DevAiCancelBtn.IsEnabled = true;
             DevAiCancelBtn.Visibility = Visibility.Visible;
@@ -301,8 +366,7 @@ public partial class MainWindow
             _isDevAiBusy = false;
             _devAiCts?.Dispose();
             _devAiCts = null;
-            DevAiScanBtn.IsEnabled = true;
-            DevAiCleanBtn.IsEnabled = true;
+            SetDevAiControlsEnabled(true);
             DevAiCancelBtn.Visibility = Visibility.Collapsed;
             DevAiProgressBar.Visibility = Visibility.Collapsed;
         }
@@ -331,6 +395,154 @@ public partial class MainWindow
                 "WSL2 / Docker 虚拟磁盘压缩脚本已复制",
                 MessageBoxButton.OK,
                 MessageBoxImage.Information);
+        }
+    }
+
+    // ==================== RULE MATCHED PATHS VIEW ====================
+
+    private void OpenRuleMatchedPathsView(RuleMatchRow row, int sourcePageIndex)
+    {
+        _rulePathsSourcePageIndex = sourcePageIndex;
+        _hasRulePathsSource = true;
+        _activeRulePathsRuleId = row.Match.Rule.Id;
+
+        BindRuleMatchedPaths(row);
+        SwitchPage(8);
+    }
+
+    private void BindRuleMatchedPaths(RuleMatchRow row)
+    {
+        string sourceLabel = _rulePathsSourcePageIndex == 3 ? "开发与 AI 专清" : "常见垃圾清理";
+        RulePathsBackBtn.ToolTip = $"返回「{sourceLabel}」";
+
+        var rows = new List<RuleMatchedPathRow>(row.Match.MatchedPaths.Count);
+        foreach (var path in row.Match.MatchedPaths)
+        {
+            long sizeBytes = row.Match.PathSizes.TryGetValue(path, out var s) ? s : 0;
+            bool isDir = Directory.Exists(path);
+            if (!isDir && !File.Exists(path))
+            {
+                isDir = (row.Match.PathItemCounts.TryGetValue(path, out var cnt) && cnt > 1)
+                        || string.IsNullOrEmpty(Path.GetExtension(path));
+            }
+
+            int itemCount = row.Match.PathItemCounts.TryGetValue(path, out var c)
+                ? c
+                : (isDir ? 0 : 1);
+
+            rows.Add(new RuleMatchedPathRow
+            {
+                FullPath = path,
+                IsDirectory = isDir,
+                SizeBytes = sizeBytes,
+                ItemCount = itemCount
+            });
+        }
+
+        _rulePathRows = rows
+            .OrderByDescending(r => r.SizeBytes)
+            .ThenBy(r => r.FullPath, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        RulePathsHeaderText.Text = $"{row.Name}（{sourceLabel} · {row.Group} · {row.RiskText}）";
+        RulePathsDetailText.Text = _rulePathRows.Count == 0
+            ? $"当前未命中任何可清理路径 · {row.AdminHint}"
+            : $"共命中 {_rulePathRows.Count} 条路径 · 合计 {row.SizeText} · {row.ItemCount:N0} 个条目 · {row.AdminHint}"
+              + (string.IsNullOrWhiteSpace(row.Description) ? "" : $"  |  {row.Description}");
+
+        RulePathsGrid.ItemsSource = _rulePathRows;
+        RulePathsGrid.SelectedItem = null;
+        RulePathsOpenBtn.IsEnabled = false;
+
+        if (_rulePathRows.Count == 0)
+        {
+            RulePathsGrid.Visibility = Visibility.Collapsed;
+            RulePathsEmptyState.Visibility = Visibility.Visible;
+            RulePathsEmptyTitle.Text = "该规则当前未命中任何路径";
+            RulePathsEmptySubtitle.Text = $"规则「{row.Name}」在本次扫描中未发现可清理内容，或相关缓存已清理完成。";
+        }
+        else
+        {
+            RulePathsEmptyState.Visibility = Visibility.Collapsed;
+            RulePathsGrid.Visibility = Visibility.Visible;
+        }
+    }
+
+    private void SyncRulePathsAfterCleanerScan(int sourcePageIndex, List<RuleMatchRow> latestRows)
+    {
+        if (!_hasRulePathsSource || _rulePathsSourcePageIndex != sourcePageIndex || string.IsNullOrEmpty(_activeRulePathsRuleId))
+            return;
+
+        var updated = latestRows.FirstOrDefault(r =>
+            string.Equals(r.Match.Rule.Id, _activeRulePathsRuleId, StringComparison.OrdinalIgnoreCase));
+
+        if (updated is not null)
+        {
+            BindRuleMatchedPaths(updated);
+        }
+        else
+        {
+            ClearRuleMatchedPathsState("原规则在最新扫描结果中已不存在（可能已在 rules.json 中禁用或移除），请返回清理页重新选择规则。");
+        }
+    }
+
+    private void ClearRuleMatchedPathsState(string emptySubtitle)
+    {
+        _activeRulePathsRuleId = null;
+        _rulePathRows = [];
+        RulePathsGrid.ItemsSource = _rulePathRows;
+        RulePathsGrid.SelectedItem = null;
+        RulePathsGrid.Visibility = Visibility.Collapsed;
+        RulePathsOpenBtn.IsEnabled = false;
+
+        RulePathsHeaderText.Text = "尚未选择清理规则";
+        RulePathsDetailText.Text = emptySubtitle;
+        RulePathsEmptyTitle.Text = "暂未加载命中路径明细";
+        RulePathsEmptySubtitle.Text = emptySubtitle;
+        RulePathsEmptyState.Visibility = Visibility.Visible;
+    }
+
+    private void RulePathsBack_Click(object sender, RoutedEventArgs e)
+    {
+        SwitchPage(_hasRulePathsSource ? _rulePathsSourcePageIndex : 2);
+    }
+
+    private void RulePathsGrid_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        RulePathsOpenBtn.IsEnabled = RulePathsGrid.SelectedItem is RuleMatchedPathRow;
+    }
+
+    private void RulePathsOpen_Click(object sender, RoutedEventArgs e)
+    {
+        if ((_hasRulePathsSource && _rulePathsSourcePageIndex == 2 && _isJunkBusy) ||
+            (_hasRulePathsSource && _rulePathsSourcePageIndex == 3 && _isDevAiBusy))
+        {
+            MessageBox.Show("来源清理页当前正在执行扫描或清理，请等待完成后再打开目录，避免资源管理器占用文件句柄。", "操作进行中", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        if (RulePathsGrid.SelectedItem is not RuleMatchedPathRow row)
+        {
+            MessageBox.Show("请先在明细列表中左键或右键选中一条路径，再点击「查看完整路径」。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        var status = Win32Native.TryOpenInExplorer(row.FullPath, fallbackToExistingAncestor: false, out _);
+        if (status == ExplorerLocateStatus.NotFound)
+        {
+            MessageBox.Show(
+                $"目标路径当前已不存在（可能已被清理、移动或磁盘未就绪），建议返回清理页重新扫描：\n\n{row.FullPath}",
+                "路径已失效",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+        }
+        else if (status == ExplorerLocateStatus.Failed)
+        {
+            MessageBox.Show(
+                $"无法启动资源管理器打开以下路径：\n\n{row.FullPath}",
+                "打开资源管理器失败",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
         }
     }
 }

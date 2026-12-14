@@ -106,6 +106,22 @@ public sealed class RuleMatchRow : NotifyBase, IHoverTipProvider
     }
 }
 
+public sealed class RuleMatchedPathRow : IHoverTipProvider
+{
+    public string FullPath { get; init; } = "";
+    public bool IsDirectory { get; init; }
+    public string Icon => IsDirectory ? "📁" : "📄";
+    public int IsDirectorySort => IsDirectory ? 0 : 1;
+    public string TypeText => IsDirectory ? "目录" : "文件";
+    public long SizeBytes { get; init; }
+    public string SizeText => FormatHelper.FormatBytes(SizeBytes);
+    public int ItemCount { get; init; }
+    public string ItemCountText => IsDirectory ? $"{ItemCount:N0} 项" : "1 项";
+
+    public string GetHoverTipText() =>
+        $"{Icon} {TypeText}\n占用体积：{SizeText} · 条目数：{ItemCountText}\n完整路径：{FullPath}\n提示：选中该行后点击顶部「📂 查看完整路径」可在资源管理器中定位。";
+}
+
 public sealed class WslDiskRow : IHoverTipProvider
 {
     public WslDiskInfo Info { get; init; } = new();
@@ -218,6 +234,7 @@ public sealed class QuarantineRow : NotifyBase, IHoverTipProvider
     public int IsDirectorySort => Entry.IsDirectory ? 0 : 1;
     public string DisplayName => Entry.DisplayName;
     public string OriginalPath => Entry.OriginalPath;
+    public string QuarantinePath => Entry.QuarantinePath;
     public long SizeBytes => Entry.SizeBytes;
     public string SizeText => FormatHelper.FormatBytes(Entry.SizeBytes);
     public string SourceModule => Entry.SourceModule switch
@@ -245,7 +262,7 @@ public sealed class QuarantineRow : NotifyBase, IHoverTipProvider
     public bool IsExpired => (DateTime.Now - Entry.QuarantinedAt).TotalDays >= Entry.RetentionDays;
 
     public string GetHoverTipText() =>
-        $"{Icon} {DisplayName}（来源：{SourceModule}）\n大小：{SizeText} · 移入时间：{QuarantinedAtText}（{AgeText}）\n原路径（还原目标）：{OriginalPath}\n原因：{Reason}";
+        $"{Icon} {DisplayName}（来源：{SourceModule}）\n大小：{SizeText} · 移入时间：{QuarantinedAtText}（{AgeText}）\n原路径（还原目标）：{OriginalPath}\n隔离区实体路径：{QuarantinePath}\n原因：{Reason}";
 }
 
 public sealed class AuditLogRow : IHoverTipProvider
