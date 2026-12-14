@@ -22,7 +22,7 @@
 # 全量构建（目标 0 Error / 0 Warning）
 dotnet build src/DiskCat.slnx -c Release -warnaserror
 
-# 自动化端到端测试（14 项真实 NTFS 沙盒 E2E；含 NTFS Junction 用例，需在非沙盒普通 Windows 权限下运行）
+# 自动化端到端测试（15 项真实 NTFS 沙盒 E2E；含 NTFS Junction 用例，需在非沙盒普通 Windows 权限下运行）
 dotnet run --project src/DiskCat.Tests/DiskCat.Tests.csproj -c Release
 
 # 一键打包轻量依赖版 (src/publish/) + 跨机零依赖单文件绿色版 (src/publish-standalone/DiskCat.exe)
@@ -68,5 +68,5 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\src\build-release.ps1 -Mod
 > 按 `R12` 棘轮机制：每在本项目踩到一次可复发的技术坑，在此追加 `A1`、`A2`...，定期合并或清理过时条目。
 
 - **A1（.NET 11 WPF 单文件打包与隔离冒烟）**：`.NET 11` WPF 混合模式程序集 `DirectWriteForwarder.dll` 无法从内存单文件直接加载，`PublishSingleFile=true` 必须保持 `IncludeNativeLibrariesForSelfExtract=true` 与 `IncludeAllContentForSelfExtract=true`（已内置于 `src/DiskCat.App/DiskCat.App.csproj` 与 `src/build-release.ps1`）。每次打包跨机单文件版后，必须将 `DiskCat.exe` 拷贝至隔离空目录做一次独立冒烟启动验证，确认零缺失运行库、零 `BadImageFormatException` 与零崩溃日志。
-- **A2（Windows 受限沙盒运行 `dotnet` 与 NTFS Junction 测试）**：在受限沙盒内执行 `dotnet build` 须设置 `DOTNET_CLI_TELEMETRY_OPTOUT=1`、`DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER=1`、`MSBUILDDISABLENODEREUSE=1`，并将 `DOTNET_CLI_HOME` / `NUGET_PACKAGES` / `APPDATA` / `LOCALAPPDATA` 重定向至工作区 `.dotnet_home`（已忽略），同时传入 `-nr:false -m:1 -p:UseSharedCompilation=false -p:RestoreConfigFile=src\NuGet.config`，以防注册表权限异常、命名管道挂死或拒绝访问用户目录 `NuGet.Config`；`DiskCat.Tests` 中第 2、5、11 项需创建 NTFS Junction（受限沙盒会返回 `Win32=5`），完整 14/14 回归测试须在非沙盒普通 Windows 权限下执行。
+- **A2（Windows 受限沙盒运行 `dotnet` 与 NTFS Junction 测试）**：在受限沙盒内执行 `dotnet build` 须设置 `DOTNET_CLI_TELEMETRY_OPTOUT=1`、`DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER=1`、`MSBUILDDISABLENODEREUSE=1`，并将 `DOTNET_CLI_HOME` / `NUGET_PACKAGES` / `APPDATA` / `LOCALAPPDATA` 重定向至工作区 `.dotnet_home`（已忽略），同时传入 `-nr:false -m:1 -p:UseSharedCompilation=false -p:RestoreConfigFile=src\NuGet.config`，以防注册表权限异常、命名管道挂死或拒绝访问用户目录 `NuGet.Config`；`DiskCat.Tests` 中第 2、5、11、15 项需创建 NTFS Junction（受限沙盒会返回 `Win32=5`），完整 15/15 回归测试须在非沙盒普通 Windows 权限下执行。
 - **A3（磁盘清理安全护栏不可绕过）**：除「专属隔离区」手动二次确认永久清空外，所有清理、去重、无损搬家旧目录操作必须一律先移入隔离区暂存；目录扫描、清理与彻底删除必须严格跳过 NTFS Reparse Point / Junction，绝不得绕过 `PathGuard` 对系统核心目录及微信/QQ 聊天数据库的硬编码保护。

@@ -6,14 +6,14 @@
 
 1. **轻量化仪表盘总览**：各逻辑盘环形容量卡片、物理盘 SMART 健康指标、C 盘可用空间变化趋势图、隔离区与累计释放统计，支持浅色/深色双主题（含 Win11 原生深色标题栏，重启持久化）。
 2. **空间占用分析**：基于 Win32 原生枚举的多线程高速扫描（严格跳过 NTFS Reparse Point / Junction 防止死循环与体积重复统计），支持交互式矩形树图（Treemap）0 延迟悬浮卡片点击下钻及全盘 Top 200 大目录/大文件排行。
-3. **常见垃圾清理（外置 `rules.json`）**：覆盖系统临时目录、显卡着色器缓存、崩溃转储、主流浏览器缓存及微信/QQ/飞书/钉钉缓存（硬编码避开聊天记录数据库本体），规则存放于 `%LOCALAPPDATA%\DiskCat\rules.json`，随时可扩展或重置。
-4. **开发与 AI 缓存专清**：集中识别 `pip / uv / conda / npm / pnpm / yarn / NuGet / Cargo / Gradle / Maven`、HuggingFace / PyTorch / Whisper / Ollama 模型及 VS Code / Cursor / Windsurf / JetBrains 缓存，并提供 Docker / WSL2 `.vhdx` 虚拟磁盘体积检测与安全压缩脚本。
+3. **常见垃圾清理（外置 `rules.json`）**：覆盖系统临时目录、显卡着色器缓存、崩溃转储、主流浏览器缓存及微信/QQ/飞书/钉钉缓存（硬编码避开聊天记录数据库本体），支持一键**取消全选**与跳转**「命中路径明细」**逐路径核查并在资源管理器中打开定位；规则存放于 `%LOCALAPPDATA%\DiskCat\rules.json`，随时可扩展或重置。
+4. **开发与 AI 缓存专清**：集中识别 `pip / uv / conda / npm / pnpm / yarn / NuGet / Cargo / Gradle / Maven`、HuggingFace / PyTorch / Whisper / Ollama 模型及 VS Code / Cursor / Windsurf / JetBrains 缓存，支持一键**取消全选**与**命中路径明细**透明核查，并提供 Docker / WSL2 `.vhdx` 虚拟磁盘体积检测与安全压缩脚本。
 5. **C 盘大目录无损搬家（NTFS Junction）**：5 步事务化流程（空间与安全预检 → 完整复制并校验文件数/字节数 → 重命名原目录检测进程占用 → 原位建立 NTFS Junction 联接 → 旧原目录归档至隔离区），失败自动回滚，随时支持一键无损搬回原位。
 6. **体积快照对比**：GZip 轻量压缩记录目录树体积快照，任选两次快照按净增长倒序对比，精准定位最近暴涨的文件夹。
 7. **重复文件扫描与清理**：三级漏斗（精确文件大小 → 首/中/尾 4KB 局部哈希 → 流式全量 SHA-256），支持按「保留最新 / 保留最早 / 保留最短路径」自动勾选副本。
 8. **全局安全核心 — 专属隔离区（Quarantine Vault）**：
    - 所有清理、去重、搬家旧备份均默认先移入隔离区暂存（同盘毫秒级原子移动，支持整目录原子换壳与中途安全取消），绝不直接硬删。
-   - 支持随时单条/批量**一键还原回原路径**（存在重名冲突时自动安全重命名避免覆盖）。
+   - 支持随时单条/批量**一键还原回原路径**（存在重名冲突时自动安全重命名避免覆盖），并可在顶栏一键**查看隔离区实体**或**定位原目录**（原文件已移走时自动回退打开最近存在的父目录）。
    - 确认软件运行无异常后，再手动按条、按超期天数或一键彻底清空释放空间。
    - 全操作审计日志记录于 `%LOCALAPPDATA%\DiskCat\audit.ndjson`，单实例互斥保护防止并发修改清单，未捕获异常兜底写入 `crash.log`。
 
@@ -49,7 +49,7 @@ DiskCat/
 │   ├── DiskCat.slnx            # 解决方案文件
 │   ├── DiskCat.Core/           # 核心引擎、安全护栏、Win32 P/Invoke 与原子持久化
 │   ├── DiskCat.App/            # WPF 仪表盘桌面端（生成 DiskCat.exe）
-│   ├── DiskCat.Tests/          # 14 项真实 NTFS 沙盒端到端回归测试
+│   ├── DiskCat.Tests/          # 15 项真实 NTFS 沙盒端到端回归测试
 │   ├── build-release.ps1       # 一键构建与双形态打包脚本
 │   └── NuGet.config            # NuGet 源配置
 ├── docs/                       # 交接状态、架构决策与通用验收清单
@@ -69,7 +69,7 @@ cd DiskCat
 # 2. 全量构建（0 Error / 0 Warning）
 dotnet build src/DiskCat.slnx -c Release -warnaserror
 
-# 3. 运行自动化端到端测试（14 项全覆盖，需普通 Windows 权限以允许创建 NTFS Junction）
+# 3. 运行自动化端到端测试（15 项全覆盖，需普通 Windows 权限以允许创建 NTFS Junction）
 dotnet run --project src/DiskCat.Tests/DiskCat.Tests.csproj -c Release
 
 # 4. 一键打包（输出至 src/publish/ 与 src/publish-standalone/，已被 .gitignore 忽略）
@@ -93,7 +93,7 @@ gh release create v1.0.0 .\src\publish-standalone\DiskCat.exe --generate-notes
 - **软件验收清单**：[docs/ACCEPTANCE_CHECKLIST.md](./docs/ACCEPTANCE_CHECKLIST.md)
 - **可复用 Agent 剧本（7 席总览入口）**：[prompts/README.md](./prompts/README.md)（涵盖功能计划 Spec、编码实现、一轮/二轮独立验收、GitHub 发版、推后文档同步与仓内规范治理）
 
-欢迎通过 Issue 反馈 Bug 或提出建议，提交 PR 前请先确认本地构建与 14 项 E2E 测试全部通过，并勾选 PR 模板检查项。
+欢迎通过 Issue 反馈 Bug 或提出建议，提交 PR 前请先确认本地构建与 15 项 E2E 测试全部通过，并勾选 PR 模板检查项。
 
 ## License
 
