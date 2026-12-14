@@ -237,8 +237,12 @@ public partial class MainWindow : Window
         for (int i = 0; i < views.Length; i++)
             views[i].Visibility = i == index ? Visibility.Visible : Visibility.Collapsed;
 
-        if (index >= 0 && index < navs.Length && navs[index].IsChecked != true)
-            navs[index].IsChecked = true;
+        if (index >= 0 && index < navs.Length)
+        {
+            if (navs[index].IsChecked != true)
+                navs[index].IsChecked = true;
+            navs[index].BringIntoView();
+        }
 
         if (index >= 0 && index < PageHeaders.Length)
         {
@@ -922,6 +926,7 @@ public partial class MainWindow : Window
         QuarantinePurgeExpiredBtn.IsEnabled = enabled;
         QuarantinePurgeSelectedBtn.IsEnabled = enabled;
         QuarantinePurgeAllBtn.IsEnabled = enabled;
+        QuarantineGrid.IsEnabled = enabled;
     }
 
     private void DataGrid_PreviewMouseRightButtonDown(object sender, MouseButtonEventArgs e)

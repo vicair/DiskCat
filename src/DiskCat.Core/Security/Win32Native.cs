@@ -405,17 +405,78 @@ public static class Win32Native
         return sb.ToString();
     }
 
+    private static string? NormalizeExplorerEntityPath(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || path.IndexOf('\0') >= 0)
+            return null;
+
+        var candidate = path.Trim();
+        if (candidate.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase) ||
+            candidate.StartsWith(@"\\.\UNC\", StringComparison.OrdinalIgnoreCase))
+        {
+            candidate = @"\\" + candidate[8..];
+        }
+        else if (candidate.StartsWith(@"\\?\", StringComparison.Ordinal) ||
+                 candidate.StartsWith(@"\\.\", StringComparison.Ordinal))
+        {
+            candidate = candidate[4..];
+            if (candidate.Length == 2 && char.IsLetter(candidate[0]) && candidate[1] == ':')
+                candidate += "\\";
+        }
+
+        if (!Path.IsPathFullyQualified(candidate))
+            return null;
+
+        try
+        {
+            var full = Path.GetFullPath(candidate);
+            if (full.Length > 3)
+                full = full.TrimEnd('\\', '/');
+            return full;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static bool IsAccessibleDirectory(string dirPath)
+    {
+        if (!Directory.Exists(dirPath))
+            return false;
+
+        if (!IsReparsePoint(dirPath))
+            return true;
+
+        try
+        {
+            using var handle = CreateFileW(
+                dirPath,
+                0,
+                FILE_SHARE_ALL,
+                IntPtr.Zero,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                IntPtr.Zero);
+            return !handle.IsInvalid;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public static (ExplorerLocateStatus Status, string? ResolvedPath, bool SelectTarget)
         ResolveExplorerTarget(string path, bool fallbackToExistingAncestor = false)
     {
-        var norm = PathGuard.Normalize(path);
+        var norm = NormalizeExplorerEntityPath(path);
         if (string.IsNullOrWhiteSpace(norm))
             return (ExplorerLocateStatus.NotFound, null, false);
 
         if (File.Exists(norm))
             return (ExplorerLocateStatus.OpenedTarget, norm, true);
 
-        if (Directory.Exists(norm))
+        if (IsAccessibleDirectory(norm))
             return (ExplorerLocateStatus.OpenedTarget, norm, false);
 
         if (fallbackToExistingAncestor)
@@ -425,7 +486,7 @@ public static class Win32Native
                 var cur = Path.GetDirectoryName(norm);
                 while (!string.IsNullOrWhiteSpace(cur))
                 {
-                    if (Directory.Exists(cur))
+                    if (IsAccessibleDirectory(cur))
                         return (ExplorerLocateStatus.OpenedAncestor, cur, false);
 
                     var parent = Path.GetDirectoryName(cur);

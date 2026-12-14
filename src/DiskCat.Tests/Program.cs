@@ -1307,5 +1307,75 @@ internal static class Program
         var rEmpty = Win32Native.ResolveExplorerTarget("   ", fallbackToExistingAncestor: true);
         Assert(rEmpty.Status == ExplorerLocateStatus.NotFound && rEmpty.ResolvedPath is null && !rEmpty.SelectTarget,
             $"Whitespace path must return NotFound, got Status={rEmpty.Status}");
+
+        // 5) [QA R1 #2] Dangling NTFS Junction must be rejected as target and skipped during ancestor fallback
+        var danglingTarget = Path.Combine(caseRoot, "dangling_target_dir");
+        var danglingLink = Path.Combine(cnDir, "dangling_junction");
+        Directory.CreateDirectory(danglingTarget);
+        Win32Native.CreateJunction(danglingLink, danglingTarget);
+        try
+        {
+            Directory.Delete(danglingTarget);
+            Assert(Win32Native.IsReparsePoint(danglingLink), "Dangling junction stub should still exist as reparse point");
+
+            var rDanglingDirect = Win32Native.ResolveExplorerTarget(danglingLink, fallbackToExistingAncestor: false);
+            Assert(rDanglingDirect.Status == ExplorerLocateStatus.NotFound &&
+                   rDanglingDirect.ResolvedPath is null &&
+                   !rDanglingDirect.SelectTarget,
+                $"Dangling junction with fallback=false must return NotFound, got Status={rDanglingDirect.Status}, Path={rDanglingDirect.ResolvedPath}");
+
+            var rDanglingChildFallback = Win32Native.ResolveExplorerTarget(
+                Path.Combine(danglingLink, "missing.txt"), fallbackToExistingAncestor: true);
+            Assert(rDanglingChildFallback.Status == ExplorerLocateStatus.OpenedAncestor &&
+                   !rDanglingChildFallback.SelectTarget &&
+                   string.Equals(rDanglingChildFallback.ResolvedPath, normCnDir, StringComparison.OrdinalIgnoreCase),
+                $"Dangling junction child fallback must skip broken junction and hit real parent {normCnDir}, got Status={rDanglingChildFallback.Status}, Path={rDanglingChildFallback.ResolvedPath}");
+
+            var rDanglingSelfFallback = Win32Native.ResolveExplorerTarget(danglingLink, fallbackToExistingAncestor: true);
+            Assert(rDanglingSelfFallback.Status == ExplorerLocateStatus.OpenedAncestor &&
+                   !rDanglingSelfFallback.SelectTarget &&
+                   string.Equals(rDanglingSelfFallback.ResolvedPath, normCnDir, StringComparison.OrdinalIgnoreCase),
+                $"Dangling junction self fallback must skip broken junction and hit real parent {normCnDir}, got Status={rDanglingSelfFallback.Status}, Path={rDanglingSelfFallback.ResolvedPath}");
+        }
+        finally
+        {
+            if (Win32Native.IsReparsePoint(danglingLink))
+                Win32Native.DeleteJunctionStubOnly(danglingLink);
+            if (Directory.Exists(danglingTarget))
+                Directory.Delete(danglingTarget, recursive: true);
+        }
+
+        // 6) [QA R1 #3] Real file with literal %USERNAME% in filename (no env-var re-expansion) & \\?\ prefix support
+        var literalEnvFile = Path.Combine(cnDir, "cache_%USERNAME%_test.tmp");
+        File.WriteAllText(literalEnvFile, "literal-env-token-file", Encoding.UTF8);
+        var expectedLiteralEnvPath = Path.GetFullPath(literalEnvFile);
+
+        var rLiteralEnv = Win32Native.ResolveExplorerTarget(literalEnvFile, fallbackToExistingAncestor: false);
+        Assert(rLiteralEnv.Status == ExplorerLocateStatus.OpenedTarget &&
+               rLiteralEnv.SelectTarget &&
+               string.Equals(rLiteralEnv.ResolvedPath, expectedLiteralEnvPath, StringComparison.OrdinalIgnoreCase),
+            $"Literal %USERNAME% filename resolution mismatch: Status={rLiteralEnv.Status}, Path={rLiteralEnv.ResolvedPath}, Select={rLiteralEnv.SelectTarget}");
+
+        var rPrefixedLiteralEnv = Win32Native.ResolveExplorerTarget(@"\\?\" + literalEnvFile, fallbackToExistingAncestor: false);
+        Assert(rPrefixedLiteralEnv.Status == ExplorerLocateStatus.OpenedTarget &&
+               rPrefixedLiteralEnv.SelectTarget &&
+               string.Equals(rPrefixedLiteralEnv.ResolvedPath, expectedLiteralEnvPath, StringComparison.OrdinalIgnoreCase),
+            $"\\\\?\\ prefixed literal %USERNAME% filename resolution mismatch: Status={rPrefixedLiteralEnv.Status}, Path={rPrefixedLiteralEnv.ResolvedPath}");
+
+        // 7) [QA R1 #3] Relative, drive-relative, and NUL-containing paths must return NotFound even with fallback=true
+        string[] invalidOrUnrootedPaths =
+        [
+            "nonexistent_rel.txt",
+            "C:nonexistent_rel.txt",
+            "C:\\abc\0def"
+        ];
+        foreach (var badPath in invalidOrUnrootedPaths)
+        {
+            var rBad = Win32Native.ResolveExplorerTarget(badPath, fallbackToExistingAncestor: true);
+            Assert(rBad.Status == ExplorerLocateStatus.NotFound &&
+                   rBad.ResolvedPath is null &&
+                   !rBad.SelectTarget,
+                $"Unrooted/invalid path must return NotFound with fallback=true (input='{badPath.Replace("\0", "\\0")}'), got Status={rBad.Status}, Path={rBad.ResolvedPath}");
+        }
     }
 }
