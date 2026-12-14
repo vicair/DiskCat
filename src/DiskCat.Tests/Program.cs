@@ -48,6 +48,7 @@ internal static class Program
             RunTest("12. [QA #4] 跨盘 RestoreEntries 遇 IOException 清理半成品回归测试", () => TestCrossVolumeRestoreCleansPartialOnIoError(sandboxRoot));
             RunTest("13. [QA #5] BuildWslCompactScript 特殊字符单引号 here-string PowerShell 实测验证", () => TestWslCompactScriptEscaping());
             RunTest("14. [QA #6] rules.json 损坏备份告警与 audit.ndjson 逐行容错测试", () => TestStorageCorruptFallbackAndAuditLineTolerance(sandboxRoot));
+            await RunTestAsync("15. [v1.1 UX] 规则单路径条目计数（排除/保护/软链）与资源管理器路径解析测试", () => TestRulePathCountsAndExplorerResolve(sandboxRoot));
         }
         finally
         {
@@ -1123,5 +1124,258 @@ internal static class Program
             "LoadAuditLogs must survive middle corrupt line and return ValidBefore");
         Assert(loadedLogs.Any(l => l.Action == "RulesCorruptFallback"),
             "LoadAuditLogs must still include earlier RulesCorruptFallback record");
+    }
+
+    private static async Task TestRulePathCountsAndExplorerResolve(string sandbox)
+    {
+        var caseRoot = Path.Combine(sandbox, "v11_ux_paths_and_explorer");
+        var isolatedStore = new AppDataStore(Path.Combine(caseRoot, "_appdata"));
+        var q = new QuarantineService(isolatedStore);
+        var cleaner = new RuleCleanerService(isolatedStore, q);
+
+        // --- Part 1: RuleScanMatch.PathItemCounts across multiple directories, single file, exclusions, protected chat db & NTFS junction ---
+        var ruleRoot = Path.Combine(caseRoot, "rules_area");
+        var dirA = Path.Combine(ruleRoot, "Cache Alpha");
+        var dirASub = Path.Combine(dirA, "sub");
+        var dirAChatMsg = Path.Combine(dirA, "Msg");
+        var dirB = Path.Combine(ruleRoot, "Cache Beta");
+        var dirBNested = Path.Combine(dirB, "nested");
+        var dirOnlyExcluded = Path.Combine(ruleRoot, "Cache OnlyExcluded");
+        var externalLinkedTarget = Path.Combine(caseRoot, "external_linked_cache");
+        Directory.CreateDirectory(dirASub);
+        Directory.CreateDirectory(dirAChatMsg);
+        Directory.CreateDirectory(dirBNested);
+        Directory.CreateDirectory(dirOnlyExcluded);
+        Directory.CreateDirectory(externalLinkedTarget);
+
+        // dirA: 2 valid files (3,000B) + excluded .db + protected chat db + NTFS Junction to external dir (3 files)
+        File.WriteAllBytes(Path.Combine(dirA, "a1.tmp"), new byte[1_000]);
+        File.WriteAllBytes(Path.Combine(dirASub, "a2.tmp"), new byte[2_000]);
+        File.WriteAllBytes(Path.Combine(dirA, "keep.db"), new byte[5_000]);
+        File.WriteAllBytes(Path.Combine(dirAChatMsg, "MicroMsg.db"), new byte[6_000]);
+        File.WriteAllBytes(Path.Combine(externalLinkedTarget, "ext1.tmp"), new byte[3_000]);
+        File.WriteAllBytes(Path.Combine(externalLinkedTarget, "ext2.tmp"), new byte[3_000]);
+        File.WriteAllBytes(Path.Combine(externalLinkedTarget, "ext3.tmp"), new byte[3_000]);
+
+        var junctionInDirA = Path.Combine(dirA, "linked_ext");
+        Win32Native.CreateJunction(junctionInDirA, externalLinkedTarget);
+
+        try
+        {
+            // dirB: 3 valid files (2,000B)
+            File.WriteAllBytes(Path.Combine(dirB, "b1.log"), new byte[500]);
+            File.WriteAllBytes(Path.Combine(dirB, "b2.log"), new byte[700]);
+            File.WriteAllBytes(Path.Combine(dirBNested, "b3.log"), new byte[800]);
+
+            // dirOnlyExcluded: only excluded .db file -> must not be listed
+            File.WriteAllBytes(Path.Combine(dirOnlyExcluded, "only.db"), new byte[4_096]);
+
+            // singleFile: 1 valid file (1,234B)
+            var singleFile = Path.Combine(ruleRoot, "single_orphan.tmp");
+            File.WriteAllBytes(singleFile, new byte[1_234]);
+
+            isolatedStore.SaveRules(
+            [
+                new CleanupRule
+                {
+                    Id = "v11-path-counts",
+                    Name = "多目录与单文件逐路径计数测试",
+                    Group = "测试",
+                    Category = RuleCategory.SystemJunk,
+                    Risk = RiskLevel.Safe,
+                    PathPatterns = [Path.Combine(ruleRoot, "Cache *"), singleFile],
+                    ExcludeSubstrings = [".db"],
+                    CleanContentsOnly = true,
+                    DefaultSelected = true,
+                    Enabled = true
+                }
+            ]);
+
+            var matches = await cleaner.ScanRulesAsync([RuleCategory.SystemJunk]);
+            Assert(matches.Count == 1, $"Expected 1 matched rule, got {matches.Count}");
+            var m = matches[0];
+
+            var normA = PathGuard.Normalize(dirA);
+            var normB = PathGuard.Normalize(dirB);
+            var normExcluded = PathGuard.Normalize(dirOnlyExcluded);
+            var normSingle = PathGuard.Normalize(singleFile);
+
+            Assert(m.MatchedPaths.Count == 3, $"Expected 3 matched paths (dirA, dirB, singleFile), got {m.MatchedPaths.Count}");
+            Assert(m.PathItemCounts.Count == 3, $"Expected 3 PathItemCounts entries, got {m.PathItemCounts.Count}");
+            Assert(!m.PathItemCounts.ContainsKey(normExcluded), "Directory with only excluded files must not appear in PathItemCounts");
+
+            Assert(m.PathItemCounts.TryGetValue(normA, out var countA) && countA == 2,
+                $"Expected dirA count=2 (excluding .db, Msg\\MicroMsg.db & junction), got {countA}");
+            Assert(m.PathSizes.TryGetValue(normA, out var sizeA) && sizeA == 3_000,
+                $"Expected dirA size=3000, got {sizeA}");
+
+            Assert(m.PathItemCounts.TryGetValue(normB, out var countB) && countB == 3,
+                $"Expected dirB count=3, got {countB}");
+            Assert(m.PathSizes.TryGetValue(normB, out var sizeB) && sizeB == 2_000,
+                $"Expected dirB size=2000, got {sizeB}");
+
+            Assert(m.PathItemCounts.TryGetValue(normSingle, out var countSingle) && countSingle == 1,
+                $"Expected singleFile count=1, got {countSingle}");
+            Assert(m.PathSizes.TryGetValue(normSingle, out var sizeSingle) && sizeSingle == 1_234,
+                $"Expected singleFile size=1234, got {sizeSingle}");
+
+            Assert(m.PathItemCounts.Values.Sum() == m.ItemCount && m.ItemCount == 6,
+                $"Sum of PathItemCounts ({m.PathItemCounts.Values.Sum()}) must equal ItemCount ({m.ItemCount}) == 6");
+            Assert(m.PathSizes.Values.Sum() == m.TotalBytes && m.TotalBytes == 6_234,
+                $"Sum of PathSizes ({m.PathSizes.Values.Sum()}) must equal TotalBytes ({m.TotalBytes}) == 6234");
+        }
+        finally
+        {
+            if (Win32Native.IsReparsePoint(junctionInDirA))
+                Win32Native.DeleteJunctionStubOnly(junctionInDirA);
+        }
+
+        // --- Part 2: Win32Native.ResolveExplorerTarget (headless, with Chinese & space paths) ---
+        var cnDir = Path.Combine(caseRoot, "中文 目录 空格测试", "子目录 A");
+        Directory.CreateDirectory(cnDir);
+        var cnFile = Path.Combine(cnDir, "测试 文件 01.txt");
+        File.WriteAllText(cnFile, "explorer-resolve-demo", Encoding.UTF8);
+
+        var normCnDir = PathGuard.Normalize(cnDir);
+        var normCnFile = PathGuard.Normalize(cnFile);
+
+        // 1) Existing file -> OpenedTarget + SelectTarget == true
+        var rFile = Win32Native.ResolveExplorerTarget(cnFile, fallbackToExistingAncestor: false);
+        Assert(rFile.Status == ExplorerLocateStatus.OpenedTarget &&
+               rFile.SelectTarget &&
+               string.Equals(rFile.ResolvedPath, normCnFile, StringComparison.OrdinalIgnoreCase),
+            $"Existing file resolution mismatch: Status={rFile.Status}, Path={rFile.ResolvedPath}, Select={rFile.SelectTarget}");
+
+        var rFileFallback = Win32Native.ResolveExplorerTarget(cnFile, fallbackToExistingAncestor: true);
+        Assert(rFileFallback.Status == ExplorerLocateStatus.OpenedTarget &&
+               rFileFallback.SelectTarget &&
+               string.Equals(rFileFallback.ResolvedPath, normCnFile, StringComparison.OrdinalIgnoreCase),
+            $"Existing file resolution with fallback=true mismatch: Status={rFileFallback.Status}");
+
+        // 2) Existing directory -> OpenedTarget + SelectTarget == false
+        var rDir = Win32Native.ResolveExplorerTarget(cnDir, fallbackToExistingAncestor: false);
+        Assert(rDir.Status == ExplorerLocateStatus.OpenedTarget &&
+               !rDir.SelectTarget &&
+               string.Equals(rDir.ResolvedPath, normCnDir, StringComparison.OrdinalIgnoreCase),
+            $"Existing directory resolution mismatch: Status={rDir.Status}, Path={rDir.ResolvedPath}, Select={rDir.SelectTarget}");
+
+        // 3) Quarantined (moved away) original path + multi-level missing subdir with fallback=true -> OpenedAncestor
+        var qEntry = q.MoveToQuarantine(cnFile, "UnitTest", "模拟隔离区定位", out var qErr);
+        Assert(qEntry is not null, $"MoveToQuarantine for explorer test failed: {qErr}");
+        Assert(!File.Exists(cnFile), "Original file should have been moved to quarantine");
+
+        var rVaultEntity = Win32Native.ResolveExplorerTarget(qEntry!.QuarantinePath, fallbackToExistingAncestor: false);
+        Assert(rVaultEntity.Status == ExplorerLocateStatus.OpenedTarget &&
+               rVaultEntity.SelectTarget &&
+               string.Equals(rVaultEntity.ResolvedPath, PathGuard.Normalize(qEntry.QuarantinePath), StringComparison.OrdinalIgnoreCase),
+            $"Quarantine entity resolution mismatch: Status={rVaultEntity.Status}, Path={rVaultEntity.ResolvedPath}");
+
+        var rOrigFallback = Win32Native.ResolveExplorerTarget(qEntry.OriginalPath, fallbackToExistingAncestor: true);
+        Assert(rOrigFallback.Status == ExplorerLocateStatus.OpenedAncestor &&
+               !rOrigFallback.SelectTarget &&
+               string.Equals(rOrigFallback.ResolvedPath, normCnDir, StringComparison.OrdinalIgnoreCase),
+            $"Quarantined original path ancestor fallback mismatch: Status={rOrigFallback.Status}, Path={rOrigFallback.ResolvedPath}");
+
+        var deepMissing = Path.Combine(cnDir, "已删除 子目录", "第二层 目录", "丢失 文件.log");
+        var rDeepFallback = Win32Native.ResolveExplorerTarget(deepMissing, fallbackToExistingAncestor: true);
+        Assert(rDeepFallback.Status == ExplorerLocateStatus.OpenedAncestor &&
+               !rDeepFallback.SelectTarget &&
+               string.Equals(rDeepFallback.ResolvedPath, normCnDir, StringComparison.OrdinalIgnoreCase),
+            $"Multi-level missing ancestor fallback mismatch: Status={rDeepFallback.Status}, Path={rDeepFallback.ResolvedPath}");
+
+        // 4) Missing path with fallback=false AND non-existent drive letter with fallback=true -> NotFound
+        var rMissingNoFallback = Win32Native.ResolveExplorerTarget(qEntry.OriginalPath, fallbackToExistingAncestor: false);
+        Assert(rMissingNoFallback.Status == ExplorerLocateStatus.NotFound &&
+               rMissingNoFallback.ResolvedPath is null &&
+               !rMissingNoFallback.SelectTarget,
+            $"Missing path with fallback=false must return NotFound, got Status={rMissingNoFallback.Status}, Path={rMissingNoFallback.ResolvedPath}");
+
+        var existingDrives = new HashSet<char>(DriveInfo.GetDrives().Select(d => char.ToUpperInvariant(d.Name[0])));
+        char unusedDrive = Enumerable.Range('D', 'Z' - 'D' + 1)
+            .Select(c => (char)c)
+            .Reverse()
+            .FirstOrDefault(c => !existingDrives.Contains(c));
+        Assert(unusedDrive != '\0', "Could not find an unused drive letter for NotFound test");
+
+        var ghostDrivePath = $@"{unusedDrive}:\不存在 目录\缺失 文件.txt";
+        var rGhostDrive = Win32Native.ResolveExplorerTarget(ghostDrivePath, fallbackToExistingAncestor: true);
+        Assert(rGhostDrive.Status == ExplorerLocateStatus.NotFound &&
+               rGhostDrive.ResolvedPath is null &&
+               !rGhostDrive.SelectTarget,
+            $"Non-existent drive path must return NotFound, got Status={rGhostDrive.Status}, Path={rGhostDrive.ResolvedPath}");
+
+        var rEmpty = Win32Native.ResolveExplorerTarget("   ", fallbackToExistingAncestor: true);
+        Assert(rEmpty.Status == ExplorerLocateStatus.NotFound && rEmpty.ResolvedPath is null && !rEmpty.SelectTarget,
+            $"Whitespace path must return NotFound, got Status={rEmpty.Status}");
+
+        // 5) [QA R1 #2] Dangling NTFS Junction must be rejected as target and skipped during ancestor fallback
+        var danglingTarget = Path.Combine(caseRoot, "dangling_target_dir");
+        var danglingLink = Path.Combine(cnDir, "dangling_junction");
+        Directory.CreateDirectory(danglingTarget);
+        Win32Native.CreateJunction(danglingLink, danglingTarget);
+        try
+        {
+            Directory.Delete(danglingTarget);
+            Assert(Win32Native.IsReparsePoint(danglingLink), "Dangling junction stub should still exist as reparse point");
+
+            var rDanglingDirect = Win32Native.ResolveExplorerTarget(danglingLink, fallbackToExistingAncestor: false);
+            Assert(rDanglingDirect.Status == ExplorerLocateStatus.NotFound &&
+                   rDanglingDirect.ResolvedPath is null &&
+                   !rDanglingDirect.SelectTarget,
+                $"Dangling junction with fallback=false must return NotFound, got Status={rDanglingDirect.Status}, Path={rDanglingDirect.ResolvedPath}");
+
+            var rDanglingChildFallback = Win32Native.ResolveExplorerTarget(
+                Path.Combine(danglingLink, "missing.txt"), fallbackToExistingAncestor: true);
+            Assert(rDanglingChildFallback.Status == ExplorerLocateStatus.OpenedAncestor &&
+                   !rDanglingChildFallback.SelectTarget &&
+                   string.Equals(rDanglingChildFallback.ResolvedPath, normCnDir, StringComparison.OrdinalIgnoreCase),
+                $"Dangling junction child fallback must skip broken junction and hit real parent {normCnDir}, got Status={rDanglingChildFallback.Status}, Path={rDanglingChildFallback.ResolvedPath}");
+
+            var rDanglingSelfFallback = Win32Native.ResolveExplorerTarget(danglingLink, fallbackToExistingAncestor: true);
+            Assert(rDanglingSelfFallback.Status == ExplorerLocateStatus.OpenedAncestor &&
+                   !rDanglingSelfFallback.SelectTarget &&
+                   string.Equals(rDanglingSelfFallback.ResolvedPath, normCnDir, StringComparison.OrdinalIgnoreCase),
+                $"Dangling junction self fallback must skip broken junction and hit real parent {normCnDir}, got Status={rDanglingSelfFallback.Status}, Path={rDanglingSelfFallback.ResolvedPath}");
+        }
+        finally
+        {
+            if (Win32Native.IsReparsePoint(danglingLink))
+                Win32Native.DeleteJunctionStubOnly(danglingLink);
+            if (Directory.Exists(danglingTarget))
+                Directory.Delete(danglingTarget, recursive: true);
+        }
+
+        // 6) [QA R1 #3] Real file with literal %USERNAME% in filename (no env-var re-expansion) & \\?\ prefix support
+        var literalEnvFile = Path.Combine(cnDir, "cache_%USERNAME%_test.tmp");
+        File.WriteAllText(literalEnvFile, "literal-env-token-file", Encoding.UTF8);
+        var expectedLiteralEnvPath = Path.GetFullPath(literalEnvFile);
+
+        var rLiteralEnv = Win32Native.ResolveExplorerTarget(literalEnvFile, fallbackToExistingAncestor: false);
+        Assert(rLiteralEnv.Status == ExplorerLocateStatus.OpenedTarget &&
+               rLiteralEnv.SelectTarget &&
+               string.Equals(rLiteralEnv.ResolvedPath, expectedLiteralEnvPath, StringComparison.OrdinalIgnoreCase),
+            $"Literal %USERNAME% filename resolution mismatch: Status={rLiteralEnv.Status}, Path={rLiteralEnv.ResolvedPath}, Select={rLiteralEnv.SelectTarget}");
+
+        var rPrefixedLiteralEnv = Win32Native.ResolveExplorerTarget(@"\\?\" + literalEnvFile, fallbackToExistingAncestor: false);
+        Assert(rPrefixedLiteralEnv.Status == ExplorerLocateStatus.OpenedTarget &&
+               rPrefixedLiteralEnv.SelectTarget &&
+               string.Equals(rPrefixedLiteralEnv.ResolvedPath, expectedLiteralEnvPath, StringComparison.OrdinalIgnoreCase),
+            $"\\\\?\\ prefixed literal %USERNAME% filename resolution mismatch: Status={rPrefixedLiteralEnv.Status}, Path={rPrefixedLiteralEnv.ResolvedPath}");
+
+        // 7) [QA R1 #3] Relative, drive-relative, and NUL-containing paths must return NotFound even with fallback=true
+        string[] invalidOrUnrootedPaths =
+        [
+            "nonexistent_rel.txt",
+            "C:nonexistent_rel.txt",
+            "C:\\abc\0def"
+        ];
+        foreach (var badPath in invalidOrUnrootedPaths)
+        {
+            var rBad = Win32Native.ResolveExplorerTarget(badPath, fallbackToExistingAncestor: true);
+            Assert(rBad.Status == ExplorerLocateStatus.NotFound &&
+                   rBad.ResolvedPath is null &&
+                   !rBad.SelectTarget,
+                $"Unrooted/invalid path must return NotFound with fallback=true (input='{badPath.Replace("\0", "\\0")}'), got Status={rBad.Status}, Path={rBad.ResolvedPath}");
+        }
     }
 }

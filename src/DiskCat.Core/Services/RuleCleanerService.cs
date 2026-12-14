@@ -67,6 +67,7 @@ public sealed class RuleCleanerService
         int itemCount = 0;
         var validPaths = new List<string>();
         var pathSizes = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        var pathItemCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var path in matchedPaths)
         {
@@ -80,6 +81,7 @@ public sealed class RuleCleanerService
                     itemCount += count;
                     validPaths.Add(path);
                     pathSizes[path] = bytes;
+                    pathItemCounts[path] = count;
                 }
             }
             else if (File.Exists(path))
@@ -91,6 +93,7 @@ public sealed class RuleCleanerService
                     itemCount++;
                     validPaths.Add(path);
                     pathSizes[path] = len;
+                    pathItemCounts[path] = 1;
                 }
                 catch { }
             }
@@ -101,6 +104,7 @@ public sealed class RuleCleanerService
             Rule = rule,
             MatchedPaths = validPaths,
             PathSizes = pathSizes,
+            PathItemCounts = pathItemCounts,
             TotalBytes = totalBytes,
             ItemCount = itemCount,
             IsSelected = rule.DefaultSelected && totalBytes > 0,

@@ -7,6 +7,14 @@ using Microsoft.Win32.SafeHandles;
 
 namespace DiskCat.Core.Security;
 
+public enum ExplorerLocateStatus
+{
+    OpenedTarget,
+    OpenedAncestor,
+    NotFound,
+    Failed
+}
+
 public static class Win32Native
 {
     private const uint GENERIC_READ = 0x80000000;
@@ -397,22 +405,130 @@ public static class Win32Native
         return sb.ToString();
     }
 
-    public static void OpenInExplorer(string path)
+    private static string? NormalizeExplorerEntityPath(string path)
     {
+        if (string.IsNullOrWhiteSpace(path) || path.IndexOf('\0') >= 0)
+            return null;
+
+        var candidate = path.Trim();
+        if (candidate.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase) ||
+            candidate.StartsWith(@"\\.\UNC\", StringComparison.OrdinalIgnoreCase))
+        {
+            candidate = @"\\" + candidate[8..];
+        }
+        else if (candidate.StartsWith(@"\\?\", StringComparison.Ordinal) ||
+                 candidate.StartsWith(@"\\.\", StringComparison.Ordinal))
+        {
+            candidate = candidate[4..];
+            if (candidate.Length == 2 && char.IsLetter(candidate[0]) && candidate[1] == ':')
+                candidate += "\\";
+        }
+
+        if (!Path.IsPathFullyQualified(candidate))
+            return null;
+
         try
         {
-            if (File.Exists(path))
-            {
-                Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{path}\"") { UseShellExecute = true });
-            }
-            else if (Directory.Exists(path))
-            {
-                Process.Start(new ProcessStartInfo("explorer.exe", $"\"{path}\"") { UseShellExecute = true });
-            }
+            var full = Path.GetFullPath(candidate);
+            if (full.Length > 3)
+                full = full.TrimEnd('\\', '/');
+            return full;
         }
         catch
         {
-            // ignore shell errors
+            return null;
         }
+    }
+
+    private static bool IsAccessibleDirectory(string dirPath)
+    {
+        if (!Directory.Exists(dirPath))
+            return false;
+
+        if (!IsReparsePoint(dirPath))
+            return true;
+
+        try
+        {
+            using var handle = CreateFileW(
+                dirPath,
+                0,
+                FILE_SHARE_ALL,
+                IntPtr.Zero,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                IntPtr.Zero);
+            return !handle.IsInvalid;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static (ExplorerLocateStatus Status, string? ResolvedPath, bool SelectTarget)
+        ResolveExplorerTarget(string path, bool fallbackToExistingAncestor = false)
+    {
+        var norm = NormalizeExplorerEntityPath(path);
+        if (string.IsNullOrWhiteSpace(norm))
+            return (ExplorerLocateStatus.NotFound, null, false);
+
+        if (File.Exists(norm))
+            return (ExplorerLocateStatus.OpenedTarget, norm, true);
+
+        if (IsAccessibleDirectory(norm))
+            return (ExplorerLocateStatus.OpenedTarget, norm, false);
+
+        if (fallbackToExistingAncestor)
+        {
+            try
+            {
+                var cur = Path.GetDirectoryName(norm);
+                while (!string.IsNullOrWhiteSpace(cur))
+                {
+                    if (IsAccessibleDirectory(cur))
+                        return (ExplorerLocateStatus.OpenedAncestor, cur, false);
+
+                    var parent = Path.GetDirectoryName(cur);
+                    if (string.IsNullOrWhiteSpace(parent) ||
+                        string.Equals(parent, cur, StringComparison.OrdinalIgnoreCase))
+                        break;
+                    cur = parent;
+                }
+            }
+            catch
+            {
+                // invalid path format falls through to NotFound
+            }
+        }
+
+        return (ExplorerLocateStatus.NotFound, null, false);
+    }
+
+    public static ExplorerLocateStatus TryOpenInExplorer(
+        string path,
+        bool fallbackToExistingAncestor,
+        out string? resolvedPath)
+    {
+        var (status, target, selectTarget) = ResolveExplorerTarget(path, fallbackToExistingAncestor);
+        resolvedPath = target;
+        if (status is ExplorerLocateStatus.NotFound || string.IsNullOrWhiteSpace(target))
+            return ExplorerLocateStatus.NotFound;
+
+        try
+        {
+            var args = selectTarget ? $"/select,\"{target}\"" : $"\"{target}\"";
+            Process.Start(new ProcessStartInfo("explorer.exe", args) { UseShellExecute = true });
+            return status;
+        }
+        catch
+        {
+            return ExplorerLocateStatus.Failed;
+        }
+    }
+
+    public static void OpenInExplorer(string path)
+    {
+        _ = TryOpenInExplorer(path, fallbackToExistingAncestor: false, out _);
     }
 }
