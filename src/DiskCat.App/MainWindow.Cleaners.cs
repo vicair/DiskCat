@@ -32,7 +32,9 @@ public partial class MainWindow
     private CancellationTokenSource? _devAiCts;
     private int _rulePathsSourcePageIndex = 2;
     private bool _hasRulePathsSource;
+    private bool _hasActiveRulePathsRule;
     private string? _activeRulePathsRuleId;
+    private string? _activeRulePathsRuleName;
     private List<RuleMatchedPathRow> _rulePathRows = [];
 
     private void SetJunkControlsEnabled(bool enabled)
@@ -404,7 +406,9 @@ public partial class MainWindow
     {
         _rulePathsSourcePageIndex = sourcePageIndex;
         _hasRulePathsSource = true;
-        _activeRulePathsRuleId = row.Match.Rule.Id;
+        _hasActiveRulePathsRule = true;
+        _activeRulePathsRuleId = string.IsNullOrWhiteSpace(row.Match.Rule.Id) ? null : row.Match.Rule.Id;
+        _activeRulePathsRuleName = string.IsNullOrWhiteSpace(row.Match.Rule.Name) ? null : row.Match.Rule.Name;
 
         BindRuleMatchedPaths(row);
         SwitchPage(8);
@@ -470,11 +474,21 @@ public partial class MainWindow
 
     private void SyncRulePathsAfterCleanerScan(int sourcePageIndex, List<RuleMatchRow> latestRows)
     {
-        if (!_hasRulePathsSource || _rulePathsSourcePageIndex != sourcePageIndex || string.IsNullOrEmpty(_activeRulePathsRuleId))
+        if (!_hasRulePathsSource || !_hasActiveRulePathsRule || _rulePathsSourcePageIndex != sourcePageIndex)
             return;
 
-        var updated = latestRows.FirstOrDefault(r =>
-            string.Equals(r.Match.Rule.Id, _activeRulePathsRuleId, StringComparison.OrdinalIgnoreCase));
+        RuleMatchRow? updated = null;
+        if (!string.IsNullOrEmpty(_activeRulePathsRuleId))
+        {
+            updated = latestRows.FirstOrDefault(r =>
+                string.Equals(r.Match.Rule.Id, _activeRulePathsRuleId, StringComparison.OrdinalIgnoreCase));
+        }
+        else if (!string.IsNullOrEmpty(_activeRulePathsRuleName))
+        {
+            updated = latestRows.FirstOrDefault(r =>
+                string.IsNullOrWhiteSpace(r.Match.Rule.Id) &&
+                string.Equals(r.Match.Rule.Name, _activeRulePathsRuleName, StringComparison.OrdinalIgnoreCase));
+        }
 
         if (updated is not null)
         {
@@ -482,13 +496,15 @@ public partial class MainWindow
         }
         else
         {
-            ClearRuleMatchedPathsState("原规则在最新扫描结果中已不存在（可能已在 rules.json 中禁用或移除），请返回清理页重新选择规则。");
+            ClearRuleMatchedPathsState("原规则在最新扫描结果中已不存在或缺少规则标识（可能已在 rules.json 中禁用、移除或未配置 Id/Name），请返回清理页重新选择规则。");
         }
     }
 
     private void ClearRuleMatchedPathsState(string emptySubtitle)
     {
+        _hasActiveRulePathsRule = false;
         _activeRulePathsRuleId = null;
+        _activeRulePathsRuleName = null;
         _rulePathRows = [];
         RulePathsGrid.ItemsSource = _rulePathRows;
         RulePathsGrid.SelectedItem = null;
