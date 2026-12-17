@@ -54,6 +54,7 @@ public sealed class QuarantineService
         out string? errorMessage)
     {
         errorMessage = null;
+        if (directoryPath != Environment.ExpandEnvironmentVariables(directoryPath)) return null;
         var normDir = PathGuard.Normalize(directoryPath);
 
         if (PathGuard.IsHardProtected(normDir, out var protectReason))
@@ -62,7 +63,7 @@ public sealed class QuarantineService
             return null;
         }
 
-        if (PathGuard.IsQuarantineOrInternalPath(normDir, _store.BaseDirectory) || Win32Native.IsReparsePoint(normDir))
+        if (PathGuard.FindUnsafeEntry(normDir, _store.BaseDirectory, default) is not null)
             return null;
 
         if (!Directory.Exists(normDir))
@@ -154,32 +155,36 @@ public sealed class QuarantineService
         Dictionary<string, string>? sharedBatchFolders = null,
         List<QuarantineEntry>? deferredEntries = null,
         List<AuditLogEntry>? deferredAudits = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        TempFileStamp? verifiedTemp = null)
     {
         errorMessage = null;
+        if (sourcePath != Environment.ExpandEnvironmentVariables(sourcePath))
+        {
+            errorMessage = "安全护栏拦截：隔离路径不能二次展开环境变量";
+            return null;
+        }
         var normSource = PathGuard.Normalize(sourcePath);
 
-        if (!bypassNonSystemChecks && PathGuard.IsHardProtected(normSource, out var protectReason))
+        if (PathGuard.IsHardProtected(normSource, out var protectReason))
         {
             errorMessage = $"安全护栏拦截: {protectReason}";
             return null;
         }
 
-        if (!bypassNonSystemChecks && PathGuard.IsProtectedCacheRootSelf(normSource, out var cacheRootReason))
+        if (PathGuard.IsProtectedCacheRootSelf(normSource, out var cacheRootReason))
         {
             errorMessage = $"安全护栏拦截: {cacheRootReason}";
             return null;
         }
 
-        if (PathGuard.IsQuarantineOrInternalPath(normSource, _store.BaseDirectory))
+        // The legacy bypass flag cannot override data protection, including in a mover backup.
+        if (verifiedTemp is null
+            ? PathGuard.FindUnsafeEntry(normSource, _store.BaseDirectory, ct) is not null
+            : !PathGuard.IsWeChatTemp(normSource) || PathGuard.IsProtectedChatData(normSource) ||
+              PathGuard.IsPrivatePath(normSource, _store.BaseDirectory) || !PathGuard.HasSafeChain(normSource, directory: false))
         {
-            errorMessage = "该路径已在隔离区或内部目录中";
-            return null;
-        }
-
-        if (Win32Native.IsReparsePoint(normSource))
-        {
-            errorMessage = "跳过软链接/联接点（避免误影响目标目录）";
+            errorMessage = "安全护栏拦截：包含受保护数据、链接或无法读取的路径";
             return null;
         }
 
@@ -231,7 +236,16 @@ public sealed class QuarantineService
             long sizeBytes;
             string? partialDeleteWarning = null;
 
-            if (sameVolume)
+            if (verifiedTemp is { } stamp)
+            {
+                if (!sameVolume || isDir) throw new IOException("无法在同卷安全隔离临时文件");
+                if (ownsItemFolder) Directory.CreateDirectory(itemFolder);
+                if (Win32Native.CheckChatTemp(normSource, stamp, destPath) is null)
+                    throw new IOException("临时文件已变化、被占用或无法确认归属");
+                preserveVaultBackup = true;
+                sizeBytes = stamp.Size;
+            }
+            else if (sameVolume)
             {
                 sizeBytes = precomputedSizeBytes ?? (isDir
                     ? CalculateDirectorySizeSafe(normSource)
@@ -445,6 +459,12 @@ public sealed class QuarantineService
         IProgress<string>? progress = null,
         CancellationToken ct = default)
     {
+        return MoveBatchCore(paths, sourceModule, reason, progress, ct, null);
+    }
+
+    internal OperationSummary MoveBatchCore(IEnumerable<string> paths, string sourceModule, string reason,
+        IProgress<string>? progress, CancellationToken ct, Dictionary<string, TempFileStamp>? verifiedFiles)
+    {
         var pathList = paths as IList<string> ?? paths.ToList();
         var summary = new OperationSummary();
         if (pathList.Count == 0) return summary;
@@ -510,7 +530,8 @@ public sealed class QuarantineService
                         sharedBatchFolders: sharedBatchFolders,
                         deferredEntries: pendingEntries,
                         deferredAudits: pendingAudits,
-                        ct: ct);
+                        ct: ct,
+                        verifiedTemp: verifiedFiles is not null && verifiedFiles.TryGetValue(path, out var stamp) ? stamp : null);
                 }
                 catch (OperationCanceledException)
                 {

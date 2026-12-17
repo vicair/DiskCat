@@ -1,4 +1,3 @@
-using System.IO.Enumeration;
 using DiskCat.Core.Models;
 using DiskCat.Core.Security;
 using DiskCat.Core.Storage;
@@ -9,12 +8,16 @@ public sealed class RuleCleanerService
 {
     private readonly AppDataStore _store;
     private readonly QuarantineService _quarantine;
+    private readonly ChatConfigSources? _config;
 
     public RuleCleanerService(AppDataStore store, QuarantineService quarantine)
     {
         _store = store;
         _quarantine = quarantine;
     }
+
+    internal RuleCleanerService(AppDataStore store, QuarantineService quarantine, ChatConfigSources config)
+        : this(store, quarantine) => _config = config;
 
     public List<CleanupRule> LoadRules() => _store.LoadRules();
 
@@ -26,7 +29,9 @@ public sealed class RuleCleanerService
         var categorySet = new HashSet<RuleCategory>(categories);
         return Task.Run(() =>
         {
-            var rules = _store.LoadRules()
+            var allRules = _store.LoadRules();
+            ChatCachePathResolver? resolver = null;
+            var rules = allRules
                 .Where(r => r.Enabled && categorySet.Contains(r.Category))
                 .ToList();
 
@@ -35,7 +40,9 @@ public sealed class RuleCleanerService
             {
                 ct.ThrowIfCancellationRequested();
                 progress?.Report($"正在扫描规则: {rule.Name}");
-                var match = EvaluateRule(rule, ct);
+                var derive = ChatCachePathResolver.CanResolve(rule, allRules);
+                if (derive) resolver ??= new(_config ?? ChatConfigSources.Current(), _store.BaseDirectory);
+                var match = EvaluateRule(rule, derive ? resolver : null, ct);
                 results.Add(match);
             }
 
@@ -46,32 +53,77 @@ public sealed class RuleCleanerService
         }, ct);
     }
 
-    private RuleScanMatch EvaluateRule(CleanupRule rule, CancellationToken ct)
+    private RuleScanMatch EvaluateRule(CleanupRule rule, ChatCachePathResolver? resolver, CancellationToken ct)
     {
+        var result = new RuleScanMatch { Rule = rule };
         var matchedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
+        var derived = new Dictionary<string, ChatCacheKind>(StringComparer.OrdinalIgnoreCase);
         foreach (var rawPattern in rule.PathPatterns)
         {
             ct.ThrowIfCancellationRequested();
-            foreach (var resolved in ExpandPattern(rawPattern))
+            // The resolver includes the original Documents root, with the same account checks.
+            if (resolver is not null && ChatCachePathResolver.IsAccountTemplate(rawPattern, rule.Id)) continue;
+            var pattern = _config is null ? rawPattern : rawPattern
+                .Replace("%USERPROFILE%", _config.Profile, StringComparison.OrdinalIgnoreCase)
+                .Replace("%APPDATA%", _config.Roaming, StringComparison.OrdinalIgnoreCase);
+            foreach (var resolved in ExpandPattern(pattern))
             {
+                if (resolved != Environment.ExpandEnvironmentVariables(resolved)) continue;
                 var norm = PathGuard.Normalize(resolved);
-                if (string.IsNullOrEmpty(norm)) continue;
-                if (IsPathExcludedOrProtected(norm, rule)) continue;
-
-                matchedPaths.Add(norm);
+                if (PathGuard.HasSafeChain(norm, directory: false) && !IsPathExcludedOrProtected(norm, rule))
+                    matchedPaths.Add(norm);
+            }
+        }
+        if (resolver is not null)
+        {
+            foreach (var candidate in resolver.Resolve(rule, ct))
+            {
+                if (IsPathExcludedOrProtected(candidate.Path, rule, candidate.Kind == ChatCacheKind.WeChat4Temp)) continue;
+                matchedPaths.Add(candidate.Path);
+                derived[candidate.Path] = candidate.Kind;
             }
         }
 
         long totalBytes = 0;
         int itemCount = 0;
         var validPaths = new List<string>();
+        var covered = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        bool CoversParent(string path)
+        {
+            for (var parent = Path.GetDirectoryName(path); parent is not null; parent = Path.GetDirectoryName(parent))
+                if (covered.Contains(parent)) return true;
+            return false;
+        }
         var pathSizes = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         var pathItemCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var path in matchedPaths)
+        foreach (var path in matchedPaths.OrderBy(p => p.Length))
         {
             ct.ThrowIfCancellationRequested();
+            if (derived.GetValueOrDefault(path) == ChatCacheKind.WeChat4Temp)
+            {
+                var files = new Dictionary<string, TempFileStamp>(StringComparer.OrdinalIgnoreCase);
+                try
+                {
+                    foreach (var file in Directory.EnumerateFiles(path))
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        if (!IsPathExcludedOrProtected(file, rule, allowTemp: true) &&
+                            Win32Native.CheckChatTemp(file) is { } stamp)
+                            files[file] = stamp;
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { continue; }
+                if (files.Count == 0) continue;
+                result.VerifiedTempFiles[path] = files;
+                validPaths.Add(path);
+                totalBytes += pathSizes[path] = files.Values.Sum(s => s.Size);
+                itemCount += pathItemCounts[path] = files.Count;
+                continue;
+            }
+
+            // Ancestors are measured first. The protected WeChat temp subtree is always counted separately.
+            if (CoversParent(path)) continue;
             if (Directory.Exists(path))
             {
                 var (bytes, count) = MeasureDirectoryForRule(path, rule, ct);
@@ -80,6 +132,7 @@ public sealed class RuleCleanerService
                     totalBytes += bytes;
                     itemCount += count;
                     validPaths.Add(path);
+                    covered.Add(path);
                     pathSizes[path] = bytes;
                     pathItemCounts[path] = count;
                 }
@@ -99,19 +152,19 @@ public sealed class RuleCleanerService
             }
         }
 
-        return new RuleScanMatch
+        if (validPaths.Any(derived.ContainsKey) || derived.Keys.Any(CoversParent))
         {
-            Rule = rule,
-            MatchedPaths = validPaths,
-            PathSizes = pathSizes,
-            PathItemCounts = pathItemCounts,
-            TotalBytes = totalBytes,
-            ItemCount = itemCount,
-            IsSelected = rule.DefaultSelected && totalBytes > 0,
-            Note = validPaths.Count == 0
-                ? "未发现可清理内容"
-                : $"{validPaths.Count} 个路径 / {itemCount} 个条目"
-        };
+            if (rule.Risk < RiskLevel.Moderate) rule.Risk = RiskLevel.Moderate;
+            rule.DefaultSelected = false;
+        }
+        result.MatchedPaths = validPaths;
+        result.PathSizes = pathSizes;
+        result.PathItemCounts = pathItemCounts;
+        result.TotalBytes = totalBytes;
+        result.ItemCount = itemCount;
+        result.IsSelected = rule.DefaultSelected && totalBytes > 0;
+        result.Note = validPaths.Count == 0 ? "未发现可清理内容" : $"{validPaths.Count} 个路径 / {itemCount} 个条目";
+        return result;
     }
 
     /// <summary>
@@ -148,6 +201,7 @@ public sealed class RuleCleanerService
                 progress?.Report($"正在准备隔离 ({mi + 1}/{activeMatches.Count})：{match.Rule.Name}");
 
                 var targetsToQuarantine = new List<string>();
+                var verified = new Dictionary<string, TempFileStamp>(StringComparer.OrdinalIgnoreCase);
                 bool cancelledDuringRule = false;
 
                 for (int ri = 0; ri < match.MatchedPaths.Count; ri++)
@@ -161,7 +215,40 @@ public sealed class RuleCleanerService
                     }
 
                     var root = match.MatchedPaths[ri];
-                    if (IsPathExcludedOrProtected(root, match.Rule))
+                    if (match.VerifiedTempFiles.TryGetValue(root, out var scanned))
+                    {
+                        if (!PathGuard.HasSafeChain(root) || IsPathExcludedOrProtected(root, match.Rule, allowTemp: true))
+                        {
+                            totalSummary.SkippedCount += scanned.Count;
+                            continue;
+                        }
+                        try
+                        {
+                            // Never add a new path found during cleanup. Only count unexpected files as skipped.
+                            foreach (var file in Directory.EnumerateFiles(root))
+                            {
+                                if (ct.IsCancellationRequested)
+                                {
+                                    cancelledDuringRule = totalSummary.WasCancelled = true;
+                                    totalSummary.RemainingCount += match.MatchedPaths.Count - ri;
+                                    break;
+                                }
+                                if (!scanned.ContainsKey(file)) totalSummary.SkippedCount++;
+                            }
+                            if (cancelledDuringRule) break;
+                            foreach (var (file, stamp) in scanned)
+                            {
+                                targetsToQuarantine.Add(file);
+                                verified[file] = stamp;
+                            }
+                        }
+                        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+                        {
+                            totalSummary.SkippedCount += scanned.Count;
+                        }
+                        continue;
+                    }
+                    if (!PathGuard.HasSafeChain(root, directory: false) || IsPathExcludedOrProtected(root, match.Rule))
                         continue;
 
                     if (match.Rule.CleanContentsOnly && Directory.Exists(root))
@@ -234,12 +321,12 @@ public sealed class RuleCleanerService
 
                 if (targetsToQuarantine.Count > 0 && !ct.IsCancellationRequested)
                 {
-                    var subSummary = _quarantine.MoveBatchToQuarantine(
+                    var subSummary = _quarantine.MoveBatchCore(
                         targetsToQuarantine,
                         moduleName,
                         match.Rule.Name,
                         progress,
-                        ct);
+                        ct, verified);
 
                     totalSummary.SucceededCount += subSummary.SucceededCount;
                     totalSummary.SkippedCount += subSummary.SkippedCount;
@@ -355,16 +442,26 @@ public sealed class RuleCleanerService
         catch { }
     }
 
-    private bool IsPathExcludedOrProtected(string path, CleanupRule rule)
+    private bool IsPathExcludedOrProtected(string path, CleanupRule rule, bool allowTemp = false)
     {
-        if (string.IsNullOrWhiteSpace(path)) return true;
+        if (string.IsNullOrWhiteSpace(path) || path != Environment.ExpandEnvironmentVariables(path)) return true;
+        if (!allowTemp && PathGuard.IsWeChatTemp(path)) return true;
         if (Win32Native.IsReparsePoint(path)) return true;
         if (PathGuard.IsHardProtected(path, out _)) return true;
-        if (PathGuard.IsQuarantineOrInternalPath(path, _store.BaseDirectory)) return true;
+        if (PathGuard.IsPrivatePath(path, _store.BaseDirectory)) return true;
         if (PathGuard.IsProtectedChatData(path)) return true;
+        return IsExcluded(path, rule);
+    }
+
+    private static bool IsExcluded(string path, CleanupRule rule)
+    {
         if (rule.ExcludeSubstrings.Any(ex => !string.IsNullOrEmpty(ex) && path.Contains(ex, StringComparison.OrdinalIgnoreCase)))
             return true;
-        return false;
+        if (rule.Category != RuleCategory.ChatAppCache) return false;
+        var name = Path.GetFileName(path);
+        return name.ToLowerInvariant() is "backup" or "backups" or "attach" or "attachment" or "attachments"
+            or "message" or "messages" or "config" or "login" or "shared" ||
+            name.Contains(".db", StringComparison.OrdinalIgnoreCase) || name.Contains(".sqlite", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
@@ -374,44 +471,7 @@ public sealed class RuleCleanerService
     /// </summary>
     private bool ContainsProtectedDescendant(string dirPath, CleanupRule rule, CancellationToken ct)
     {
-        if (IsPathExcludedOrProtected(dirPath, rule))
-            return true;
-
-        var stack = new Stack<string>();
-        stack.Push(dirPath);
-
-        while (stack.Count > 0)
-        {
-            ct.ThrowIfCancellationRequested();
-            var current = stack.Pop();
-            try
-            {
-                foreach (var file in Directory.EnumerateFiles(current))
-                {
-                    ct.ThrowIfCancellationRequested();
-                    if (IsPathExcludedOrProtected(file, rule))
-                        return true;
-                }
-
-                foreach (var sub in Directory.EnumerateDirectories(current))
-                {
-                    ct.ThrowIfCancellationRequested();
-                    if (IsPathExcludedOrProtected(sub, rule))
-                        return true;
-                    stack.Push(sub);
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch
-            {
-                return true;
-            }
-        }
-
-        return false;
+        return PathGuard.FindUnsafeEntry(dirPath, _store.BaseDirectory, ct, p => IsExcluded(p, rule)) is not null;
     }
 
     private void CollectSafeQuarantineTargets(
@@ -513,7 +573,8 @@ public sealed class RuleCleanerService
 
         if (!expanded.Contains('*') && !expanded.Contains('?'))
         {
-            return (Directory.Exists(expanded) || File.Exists(expanded)) ? [expanded] : [];
+            try { return PathGuard.HasSafeChain(Path.GetFullPath(expanded), directory: false) ? [expanded] : []; }
+            catch (Exception ex) when (ex is IOException or ArgumentException or NotSupportedException) { return []; }
         }
 
         var root = Path.GetPathRoot(expanded);
@@ -531,7 +592,8 @@ public sealed class RuleCleanerService
 
             foreach (var baseDir in currentMatches)
             {
-                if (!Directory.Exists(baseDir)) continue;
+                if (!PathGuard.HasSafeChain(baseDir) || PathGuard.IsProtectedChatData(baseDir) ||
+                    PathGuard.IsWeChatTemp(baseDir)) continue;
                 try
                 {
                     if (!seg.Contains('*') && !seg.Contains('?'))

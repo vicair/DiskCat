@@ -113,8 +113,11 @@ public sealed class CleanupRule
     public bool Enabled { get; set; } = true;
 }
 
+internal readonly record struct TempFileStamp(uint Volume, ulong FileId, long Size, long LastWrite, long Created);
+
 public sealed class RuleScanMatch
 {
+    internal Dictionary<string, Dictionary<string, TempFileStamp>> VerifiedTempFiles { get; } = new(StringComparer.OrdinalIgnoreCase);
     public CleanupRule Rule { get; set; } = new();
     public List<string> MatchedPaths { get; set; } = [];
     public Dictionary<string, long> PathSizes { get; set; } = new(StringComparer.OrdinalIgnoreCase);

@@ -45,7 +45,7 @@ public sealed class DuplicateFinderService
         CancellationToken ct)
     {
         var normRoot = PathGuard.Normalize(rootPath);
-        if (!Directory.Exists(normRoot))
+        if (!PathGuard.HasSafeChain(normRoot))
             throw new DirectoryNotFoundException($"目录不存在: {normRoot}");
 
         // === Stage 1: Enumerate & Group by Exact Size ===
@@ -62,7 +62,8 @@ public sealed class DuplicateFinderService
             ct.ThrowIfCancellationRequested();
             var currentDir = dirStack.Pop();
             if (Win32Native.IsReparsePoint(currentDir)) continue;
-            if (PathGuard.IsQuarantineOrInternalPath(currentDir, _store.BaseDirectory)) continue;
+            if (PathGuard.IsPrivatePath(currentDir, _store.BaseDirectory) ||
+                PathGuard.IsProtectedChatData(currentDir) || PathGuard.IsWeChatTemp(currentDir)) continue;
 
             try
             {
@@ -80,7 +81,8 @@ public sealed class DuplicateFinderService
                     ct.ThrowIfCancellationRequested();
                     var e = en.Current;
                     if ((e.Attributes & FileAttributes.ReparsePoint) != 0) continue;
-                    if (PathGuard.IsQuarantineOrInternalPath(e.FullPath, _store.BaseDirectory)) continue;
+                    if (PathGuard.IsPrivatePath(e.FullPath, _store.BaseDirectory) ||
+                        PathGuard.IsProtectedChatData(e.FullPath) || PathGuard.IsWeChatTemp(e.FullPath)) continue;
 
                     if (e.IsDirectory)
                     {

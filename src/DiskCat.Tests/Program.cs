@@ -49,6 +49,8 @@ internal static class Program
             RunTest("13. [QA #5] BuildWslCompactScript 特殊字符单引号 here-string PowerShell 实测验证", () => TestWslCompactScriptEscaping());
             RunTest("14. [QA #6] rules.json 损坏备份告警与 audit.ndjson 逐行容错测试", () => TestStorageCorruptFallbackAndAuditLineTolerance(sandboxRoot));
             await RunTestAsync("15. [v1.1 UX] 规则单路径条目计数（排除/保护/软链）与资源管理器路径解析测试", () => TestRulePathCountsAndExplorerResolve(sandboxRoot));
+            await RunTestAsync("16. QQ / 微信迁移配置、模板、计数与重扫", () => TestChatResolution(sandboxRoot));
+            await RunTestAsync("17. 聊天库、临时文件身份与隔离还原", () => TestChatProtection(sandboxRoot));
         }
         finally
         {
@@ -1377,5 +1379,176 @@ internal static class Program
                    !rBad.SelectTarget,
                 $"Unrooted/invalid path must return NotFound with fallback=true (input='{badPath.Replace("\0", "\\0")}'), got Status={rBad.Status}, Path={rBad.ResolvedPath}");
         }
+    }
+
+    private static string Sample(string path, int size = 10)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllBytes(path, new byte[size]);
+        return path;
+    }
+
+    private static CleanupRule ChatRule(string id) => DefaultRulesProvider.CreateDefaultRules().Single(r => r.Id == id);
+
+    private static async Task TestChatResolution(string sandbox)
+    {
+        var root = Path.Combine(sandbox, "chat16");
+        string At(string path) => Path.Combine(root, path);
+        var store = new AppDataStore(At("app"));
+        var q = new QuarantineService(store);
+        int reads = 0;
+        var sources = new ChatConfigSources(At("home"), At("文档"), At("public"), At("roaming"),
+            () => { reads++; return At(@"回退\WeChat Files"); });
+        var cleaner = new RuleCleanerService(store, q, sources);
+        Task<List<RuleScanMatch>> Scan() => cleaner.ScanRulesAsync([RuleCategory.ChatAppCache]);
+        var qq = ChatRule("chat-qq-cache");
+        var wx = ChatRule("chat-wechat-cache");
+        qq.Risk = wx.Risk = RiskLevel.Safe;
+        qq.DefaultSelected = wx.DefaultSelected = true;
+        var ini = Sample(At(@"public\Tencent\QQ\UserDataInfo.ini"));
+        var qqRoot = At("自定义 QQ");
+        string QqConfig(string path, int type = 2) => $"[UserDataSet]\r\nUserDataSavePathType={type}\r\nUserDataSavePath={path}";
+        File.WriteAllBytes(ini, CodePagesEncodingProvider.Instance.GetEncoding(936)!.GetBytes(QqConfig(qqRoot)));
+        Sample(At(@"自定义 QQ\123456\Image\C2C\file.bin"));
+        Sample(At(@"自定义 QQ\777777\Image\Group2\pic.jpg"));
+        Sample(At(@"自定义 QQ\shared\Image\C2C\keep.jpg"));
+        Sample(At(@"自定义 QQ\123456\Image\C2C\nt_db\keep"));
+        Sample(At(@"文档\Tencent Files\888888\nt_qq\nt_data\Pic\pic.jpg"));
+        Sample(At(@"home\Documents\Tencent Files\888888\Image\C2C\pic.jpg"));
+        Sample(At(@"roaming\Tencent\QQ\Temp\fixed.bin"));
+        var oldIni = Sample(At(@"roaming\Tencent\WeChat\All Users\config\3ebffe94.ini"));
+        File.WriteAllText(oldIni, At("微信 迁移"), Encoding.Unicode);
+        Sample(At(@"微信 迁移\WeChat Files\wxid_1\FileStorage\Cache\legacy"));
+        Sample(At(@"微信 迁移\WeChat Files\wxid_1\FileStorage\General\Data\legacy"));
+        Sample(At(@"回退\WeChat Files\wxid_2\FileStorage\Temp\fallback"));
+        var modernIni = Sample(At(@"roaming\Tencent\xwechat\config\path.ini"));
+        File.WriteAllText(modernIni, At("迁移4"), Encoding.UTF8);
+        File.WriteAllText(Sample(At(@"roaming\Tencent\xwechat\config\second.ini")), At(@"迁移4\XWECHAT_FILES"));
+        File.WriteAllText(Sample(At(@"roaming\Tencent\xwechat\config\bad.ini")), At(@"坏配置\..\坏配置"));
+        File.WriteAllText(Sample(At(@"roaming\Tencent\xwechat\config\big.ini")), At(@"坏配置") + new string(' ', 17000));
+        File.WriteAllText(Sample(At(@"roaming\Tencent\xwechat\config\sub\hidden.ini")), At(@"坏配置"));
+        foreach (var prefix in new[] { "迁移4", "home", "文档", "坏配置" })
+        {
+            Directory.CreateDirectory(At(prefix + @"\xwechat_files\wxid_1\db_storage"));
+            Sample(At(prefix + @"\xwechat_files\wxid_1\cache\abc"));
+            Sample(At(prefix + @"\xwechat_files\wxid_1\temp\ok.tmp"));
+            Sample(At(prefix + @"\xwechat_files\wxid_1\cache\excluded.db"));
+            Sample(At(prefix + @"\xwechat_files\wxid_1\cache\attach\keep"));
+            Sample(At(prefix + @"\xwechat_files\wxid_fake\cache\keep"));
+        }
+        var custom = Sample(At(@"custom\child\ok"));
+        wx.PathPatterns.AddRange([At("custom"), At("CUSTOM"), custom]);
+        store.SaveRules([qq, wx]);
+        var before = File.ReadAllBytes(store.RulesFilePath);
+        var rows = await Scan();
+        Assert(rows.Count == 2 && reads == 0, "Unique rows, valid ini must take priority over registry");
+        foreach (var row in rows)
+        {
+            int expected = row.Rule.Id == qq.Id ? 5 : 9;
+            Assert(row.ItemCount == expected && row.TotalBytes == expected * 10 &&
+                row.PathSizes.Values.Sum() == row.TotalBytes && row.PathItemCounts.Values.Sum() == row.ItemCount &&
+                row.MatchedPaths.Count == expected, $"Unexpected count for {row.Rule.Id}: {row.ItemCount}, {string.Join(", ", row.MatchedPaths)}");
+            Assert(!row.IsSelected && !row.Rule.DefaultSelected && row.Rule.Risk >= RiskLevel.Moderate, "Derived paths auto-selected");
+        }
+        Assert(before.SequenceEqual(File.ReadAllBytes(store.RulesFilePath)), "Valid rules.json was changed");
+        File.WriteAllText(oldIni, "D:");
+        File.WriteAllText(ini, QqConfig(qqRoot, 1));
+        wx.PathPatterns.RemoveAll(p => p.EndsWith(@"\Temp", StringComparison.OrdinalIgnoreCase));
+        store.SaveRules([wx, qq]);
+        var again = await Scan();
+        Assert(reads == 1 && again.Single(r => r.Rule.Id == wx.Id).ItemCount == 4 &&
+            again.Single(r => r.Rule.Id == qq.Id).ItemCount == 3, "Removed templates or stale QQ roots still active");
+        wx.PathPatterns.Add(@"%USERPROFILE%\Documents\WeChat Files\*\FileStorage\Temp");
+        var newRoot = At(@"新目录\Tencent Files");
+        Sample(Path.Combine(newRoot, @"1212\Image\C2C\extra"));
+        File.WriteAllText(ini, QqConfig(At("新目录")));
+        store.SaveRules([wx, qq]);
+        again = await Scan();
+        Assert(again.Single(r => r.Rule.Id == wx.Id).MatchedPaths.Any(p => p.StartsWith(At("回退"))) &&
+            again.Single(r => r.Rule.Id == qq.Id).MatchedPaths.Any(p => p.StartsWith(newRoot)), "Fallback or named QQ root missed");
+        File.WriteAllText(ini, QqConfig(qqRoot) + "\nUserDataSavePath=" + newRoot);
+        wx.Enabled = false;
+        store.SaveRules([qq, wx]);
+        Assert((await Scan()).Single().ItemCount == 3 && reads == 2, "Ambiguous or disabled config accepted");
+        File.WriteAllText(ini, QqConfig(qqRoot));
+        var copy = ChatRule(qq.Id);
+        store.SaveRules([qq, copy]);
+        Assert((await Scan()).All(m => m.MatchedPaths.All(p => !p.StartsWith(qqRoot))), "Duplicate IDs triggered derivation");
+        copy.Id = "";
+        qq.CleanContentsOnly = false;
+        store.SaveRules([qq, copy]);
+        Assert((await Scan()).All(m => m.MatchedPaths.All(p => !p.StartsWith(qqRoot))), "Custom rules triggered derivation");
+    }
+
+    private static async Task TestChatProtection(string sandbox)
+    {
+        var root = Path.Combine(sandbox, "chat17");
+        string At(string path) => Path.Combine(root, path);
+        var store = new AppDataStore(At("app"));
+        var q = new QuarantineService(store);
+        var cleaner = new RuleCleanerService(store, q, new(At("profile"), At("docs"), At("common"), At("roam"), () => null));
+        var ini = Sample(At(@"roam\Tencent\xwechat\config\save.ini"));
+        File.WriteAllText(ini, At("data"));
+        const string account = @"data\xwechat_files\wxid_demo";
+        string Temp(string name) => At(account + @"\temp\" + name);
+        var secret = Sample(At(account + @"\DB_Storage\sub\keep.bin"));
+        var db = At(account + @"\DB_Storage");
+        Assert(PathGuard.IsProtectedChatData(db) && PathGuard.IsProtectedChatData(db + "\\") &&
+            PathGuard.IsProtectedChatData(@"\\?\" + secret) && PathGuard.IsProtectedChatData(@"\\.\" + db) &&
+            !PathGuard.IsProtectedChatData(db + "_old"), "db_storage guard boundary");
+        foreach (var invalid in new[] { "D:", @"D:relative", @"\\host\folder", @"\\?\C:\dir", @"C:\..\data",
+                     @"C:\windows\*", @"C:\%USERNAME%", "C:\\a\0b", @"C:\a:stream", @"C:\a.\b" })
+            Assert(!PathGuard.TryLocalPath(invalid, out _), "Invalid path accepted: " + invalid);
+        var kept = new[] { "locked.tmp", "inuse.tmp", "changed.tmp", "replace.tmp", "report.pdf.tmp", "chat.db-wal.tmp",
+            "attach.tmp", "unknown", "new.tmp", @"attachment\ok.tmp" };
+        foreach (var name in kept.Where(n => n != "new.tmp")) Sample(Temp(name));
+        var good = Sample(Temp("safe_1.tmp"), 12);
+        var safeSibling = Sample(At(account + @"\cache\sub\safe"));
+        var hidden = Sample(At(account + @"\cache\sub\db_storage\secret"));
+        var external = Sample(At(@"outside\nested\keep.bin"));
+        Win32Native.CreateJunction(At(account + @"\cache\link"), At("outside"));
+        Win32Native.CreateJunction(At(@"data\xwechat_files\other"), At(account));
+        Win32Native.CreateJunction(At(@"alias"), At("data"));
+        File.WriteAllText(Sample(At(@"roam\Tencent\xwechat\config\unsafe.ini")), At("alias"));
+        foreach (var path in new[] { secret, db, At(account), At(account + @"\cache"), At("data"), good,
+                     At(account + @"\temp"), At(account + @"\cache\link\nested"), At(@"alias\xwechat_files\wxid_demo\cache") })
+        {
+            Assert(q.MoveToQuarantine(path, "test", "direct", out _, true) is null, "Direct bypass: " + path);
+            Assert(q.MoveBatchToQuarantine([path], "test", "batch").SucceededCount == 0, "Batch bypass");
+            Assert(q.TryAtomicQuarantineContentsOfDirectory(path, "test", "swap", 0, out _) is null, "Atomic bypass");
+        }
+        Assert(q.GetAllEntries().Count == 0 && (await new DuplicateFinderService(store).FindDuplicatesAsync(db, 1)).Count == 0,
+            "Protected data leaked into manifest or duplicates");
+        var mover = new JunctionMoverService(store, q);
+        try { await mover.MoveWithJunctionAsync(db, At("target")); throw new Exception("Moved protected directory"); }
+        catch (InvalidOperationException) { }
+        Assert(!Directory.Exists(At("target")) && store.LoadMovedJunctions().Count == 0, "Mover wrote before rejection");
+        store.SaveRules([ChatRule("chat-wechat-cache")]);
+        using var locked = File.Open(Temp("locked.tmp"), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        var row = (await cleaner.ScanRulesAsync([RuleCategory.ChatAppCache])).Single();
+        Assert(row.ItemCount == 5 && row.TotalBytes == 52 && row.MatchedPaths.Count == 2,
+            $"Unexpected safe candidates: {row.ItemCount} / {row.TotalBytes}");
+        using var inUse = File.Open(Temp("inuse.tmp"), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        File.AppendAllText(Temp("changed.tmp"), "changed");
+        var replaced = Temp("replace.tmp");
+        var stamp = File.GetLastWriteTimeUtc(replaced);
+        File.Move(replaced, At("old"));
+        Sample(replaced);
+        File.SetLastWriteTimeUtc(replaced, stamp);
+        Sample(Temp("new.tmp"));
+        File.WriteAllText(ini, At("after"));
+        var late = Sample(At(@"after\xwechat_files\wxid_late\cache\new"));
+        Directory.CreateDirectory(At(@"after\xwechat_files\wxid_late\db_storage"));
+        row.IsSelected = true;
+        var summary = await cleaner.CleanSelectedRulesAsync([row]);
+        Assert(summary.SucceededCount == 2 && summary.SkippedCount >= 4 && !File.Exists(good) && !File.Exists(safeSibling),
+            $"Verified cleanup: {summary.SucceededCount} / {summary.SkippedCount} {string.Join(",", summary.Failures.Select(f => f.Reason))}");
+        Assert(kept.All(name => File.Exists(Temp(name))) && new[] { secret, hidden, external, late }.All(File.Exists)
+            && File.ReadAllBytes(secret).SequenceEqual(new byte[10]), "Changed or protected content moved");
+        var entries = q.GetAllEntries();
+        Assert(entries.Count == 2 && q.RestoreEntries(entries.Select(e => e.Id)).SucceededCount == 2 &&
+            File.Exists(good) && File.Exists(safeSibling) && q.GetAllEntries().Count == 0, "Verified restore failed");
+        var updated = (await cleaner.ScanRulesAsync([RuleCategory.ChatAppCache])).Single();
+        Assert(updated.ItemCount == 1 && updated.MatchedPaths.Single().StartsWith(At("after")), "Scan reused obsolete snapshot");
     }
 }
