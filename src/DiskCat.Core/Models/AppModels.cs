@@ -117,6 +117,7 @@ internal readonly record struct TempFileStamp(uint Volume, ulong FileId, long Si
 
 public sealed class RuleScanMatch
 {
+    internal HashSet<string> DerivedChatPaths { get; } = new(StringComparer.OrdinalIgnoreCase);
     internal Dictionary<string, Dictionary<string, TempFileStamp>> VerifiedTempFiles { get; } = new(StringComparer.OrdinalIgnoreCase);
     public CleanupRule Rule { get; set; } = new();
     public List<string> MatchedPaths { get; set; } = [];

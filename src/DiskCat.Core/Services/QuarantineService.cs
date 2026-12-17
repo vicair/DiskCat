@@ -52,7 +52,14 @@ public sealed class QuarantineService
         string reason,
         long? precomputedSizeBytes,
         out string? errorMessage)
+        => TryAtomicQuarantineContentsOfDirectory(directoryPath, sourceModule, reason, precomputedSizeBytes,
+            null, default, out _, out errorMessage);
+
+    internal QuarantineEntry? TryAtomicQuarantineContentsOfDirectory(
+        string directoryPath, string sourceModule, string reason, long? precomputedSizeBytes,
+        Func<string, bool>? excluded, CancellationToken ct, out bool allowFallback, out string? errorMessage)
     {
+        allowFallback = true;
         errorMessage = null;
         if (directoryPath != Environment.ExpandEnvironmentVariables(directoryPath)) return null;
         var normDir = PathGuard.Normalize(directoryPath);
@@ -63,12 +70,6 @@ public sealed class QuarantineService
             return null;
         }
 
-        if (PathGuard.FindUnsafeEntry(normDir, _store.BaseDirectory, default) is not null)
-            return null;
-
-        if (!Directory.Exists(normDir))
-            return null;
-
         // Never swap-and-recreate Windows system folders or %TEMP% root (preserves OS-managed ACLs)
         var winDir = PathGuard.Normalize(Environment.GetFolderPath(Environment.SpecialFolder.Windows));
         var userTemp = PathGuard.Normalize(Path.GetTempPath());
@@ -78,12 +79,17 @@ public sealed class QuarantineService
             return null;
         }
 
+        if (PathGuard.FindUnsafeEntry(normDir, _store.BaseDirectory, ct, excluded) is not null || !Directory.Exists(normDir))
+            return null;
+
         var volumeRoot = Path.GetPathRoot(normDir) ?? "C:\\";
         var vaultRoot = ResolveVaultRootForVolume(volumeRoot);
         if (!string.Equals(Path.GetPathRoot(normDir), Path.GetPathRoot(vaultRoot), StringComparison.OrdinalIgnoreCase))
             return null;
 
         string? itemFolder = null;
+        string? unregisteredCopy = null;
+        (uint Volume, ulong Index)? placeholder = null;
         try
         {
             long sizeBytes = precomputedSizeBytes ?? CalculateDirectorySizeSafe(normDir);
@@ -96,15 +102,11 @@ public sealed class QuarantineService
             var destPath = Path.Combine(itemFolder, leafName);
 
             Directory.Move(normDir, destPath);
-            try
-            {
-                Directory.CreateDirectory(normDir);
-            }
-            catch
-            {
-                try { Directory.Move(destPath, normDir); } catch { }
-                throw;
-            }
+            // After the rename a failure is transactional. Do not retry the same data as a loose batch.
+            allowFallback = false;
+            unregisteredCopy = destPath;
+            Win32Native.CreateNewDirectory(normDir);
+            placeholder = Win32Native.DirectoryIdentity(normDir);
 
             var entry = new QuarantineEntry
             {
@@ -122,6 +124,7 @@ public sealed class QuarantineService
             };
 
             _store.UpdateQuarantineEntries(entries => entries.Add(entry));
+            unregisteredCopy = null;
 
             _store.AppendAuditLog(new AuditLogEntry
             {
@@ -137,9 +140,25 @@ public sealed class QuarantineService
         }
         catch (Exception ex)
         {
-            if (!string.IsNullOrEmpty(itemFolder))
-                TryCleanupFolderNoThrow(itemFolder);
+            // A failed manifest write must never cause recursive cleanup of the only copy.
             errorMessage = ex.Message;
+            if (unregisteredCopy is not null)
+            {
+                try
+                {
+                    if (placeholder.HasValue && PathGuard.HasSafeChain(normDir) && Win32Native.DirectoryIdentity(normDir) == placeholder)
+                        Directory.Delete(normDir, recursive: false);
+                    Directory.Move(unregisteredCopy, normDir);
+                }
+                catch
+                {
+                    errorMessage += $"，原内容已保留在 {unregisteredCopy}";
+                }
+            }
+            if (itemFolder is not null)
+            {
+                try { Directory.Delete(itemFolder, recursive: false); } catch { }
+            }
             return null;
         }
     }

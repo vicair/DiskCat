@@ -306,7 +306,7 @@ public static class PathGuard
         var parts = value[3..].Split(['\\', '/'], StringSplitOptions.RemoveEmptyEntries);
         foreach (var part in parts)
         {
-            if (part.EndsWith('.') || part.EndsWith(' ') || part.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            if (AmbiguousSegment(part) || part.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
                 return false;
             var stem = part.Split('.')[0].TrimEnd().ToUpperInvariant();
             if (stem is "CON" or "PRN" or "AUX" or "NUL" or "CONIN$" or "CONOUT$" ||
@@ -315,6 +315,15 @@ public static class PathGuard
         }
         path = char.ToUpperInvariant(value[0]) + @":\" + string.Join('\\', parts);
         return true;
+    }
+
+    // Trailing dots/spaces and DOS short aliases can refer to a different protected long name.
+    private static bool AmbiguousSegment(string part)
+    {
+        int tilde = part.LastIndexOf('~');
+        return part.EndsWith('.') || part.EndsWith(' ') ||
+            (tilde > 0 && tilde + 1 < part.Length && char.IsAsciiDigit(part[tilde + 1]) &&
+                Path.GetFileNameWithoutExtension(part).Length <= 8);
     }
 
     // Check from the root down. Only a missing suffix is allowed for a proposed destination.
@@ -327,6 +336,7 @@ public static class PathGuard
             var current = root;
             foreach (var part in path[root.Length..].Split('\\', StringSplitOptions.RemoveEmptyEntries).Prepend(""))
             {
+                if (AmbiguousSegment(part)) return false;
                 current = Path.Combine(current, part);
                 FileAttributes attrs;
                 try { attrs = File.GetAttributes(current); }

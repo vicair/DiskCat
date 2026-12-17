@@ -1494,12 +1494,14 @@ internal static class Program
         const string account = @"data\xwechat_files\wxid_demo";
         string Temp(string name) => At(account + @"\temp\" + name);
         var secret = Sample(At(account + @"\DB_Storage\sub\keep.bin"));
+        Sample(At(account + @"\DB_Storage\sub\duplicate.bin"));
+        var nested = Sample(At(@"parent\sub\db_storage\chat.bin"));
         var db = At(account + @"\DB_Storage");
         Assert(PathGuard.IsProtectedChatData(db) && PathGuard.IsProtectedChatData(db + "\\") &&
             PathGuard.IsProtectedChatData(@"\\?\" + secret) && PathGuard.IsProtectedChatData(@"\\.\" + db) &&
             !PathGuard.IsProtectedChatData(db + "_old"), "db_storage guard boundary");
         foreach (var invalid in new[] { "D:", @"D:relative", @"\\host\folder", @"\\?\C:\dir", @"C:\..\data",
-                     @"C:\windows\*", @"C:\%USERNAME%", "C:\\a\0b", @"C:\a:stream", @"C:\a.\b" })
+                     @"C:\windows\*", @"C:\%USERNAME%", "C:\\a\0b", @"C:\a:stream", @"C:\a.\b", @"C:\DB_STO~1\data" })
             Assert(!PathGuard.TryLocalPath(invalid, out _), "Invalid path accepted: " + invalid);
         var kept = new[] { "locked.tmp", "inuse.tmp", "changed.tmp", "replace.tmp", "report.pdf.tmp", "chat.db-wal.tmp",
             "attach.tmp", "unknown", "new.tmp", @"attachment\ok.tmp" };
@@ -1512,7 +1514,7 @@ internal static class Program
         Win32Native.CreateJunction(At(@"data\xwechat_files\other"), At(account));
         Win32Native.CreateJunction(At(@"alias"), At("data"));
         File.WriteAllText(Sample(At(@"roam\Tencent\xwechat\config\unsafe.ini")), At("alias"));
-        foreach (var path in new[] { secret, db, At(account), At(account + @"\cache"), At("data"), good,
+        foreach (var path in new[] { secret, db, At("parent"), At(account), At(account + @"\cache"), At("data"), good,
                      At(account + @"\temp"), At(account + @"\cache\link\nested"), At(@"alias\xwechat_files\wxid_demo\cache") })
         {
             Assert(q.MoveToQuarantine(path, "test", "direct", out _, true) is null, "Direct bypass: " + path);
@@ -1522,8 +1524,12 @@ internal static class Program
         Assert(q.GetAllEntries().Count == 0 && (await new DuplicateFinderService(store).FindDuplicatesAsync(db, 1)).Count == 0,
             "Protected data leaked into manifest or duplicates");
         var mover = new JunctionMoverService(store, q, new TestVolumes().ForSandbox(store));
-        try { await mover.MoveWithJunctionAsync(db, At("target")); throw new Exception("Moved protected directory"); }
-        catch (InvalidOperationException) { }
+        foreach (var source in new[] { db, At("parent") })
+        {
+            try { await mover.MoveWithJunctionAsync(source, At("target")); throw new Exception("Moved protected directory"); }
+            catch (InvalidOperationException ex) { Assert(ex.Message.Contains("保护"), "Unexpected mover guard error"); }
+        }
+        Assert(File.Exists(nested), "Nested database moved with its parent");
         Assert(!Directory.Exists(At("target")) && store.LoadMovedJunctions().Count == 0, "Mover wrote before rejection");
         store.SaveRules([ChatRule("chat-wechat-cache")]);
         using var locked = File.Open(Temp("locked.tmp"), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
@@ -1552,6 +1558,22 @@ internal static class Program
             File.Exists(good) && File.Exists(safeSibling) && q.GetAllEntries().Count == 0, "Verified restore failed");
         var updated = (await cleaner.ScanRulesAsync([RuleCategory.ChatAppCache])).Single();
         Assert(updated.ItemCount == 1 && updated.MatchedPaths.Single().StartsWith(At("after")), "Scan reused obsolete snapshot");
+        var lateTemp = Sample(At(@"after\xwechat_files\wxid_late\temp\new.tmp"));
+        var orphaned = (await cleaner.ScanRulesAsync([RuleCategory.ChatAppCache])).Single();
+        orphaned.IsSelected = true;
+        Directory.Move(At(@"after\xwechat_files\wxid_late\db_storage"), At("missing-marker"));
+        var skipped = await cleaner.CleanSelectedRulesAsync([orphaned]);
+        Assert(skipped.SkippedCount == 2 && File.Exists(lateTemp) && File.Exists(late) && q.GetAllEntries().Count == 0,
+            "An account without its marker was still cleaned");
+
+        var rollback = Sample(At(@"swap\cache.bin"));
+        using var manifestLock = File.Open(store.QuarantineManifestPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        var failedSwap = await cleaner.CleanSelectedRulesAsync([new RuleScanMatch
+        {
+            Rule = new CleanupRule { Name = "manifest lock" }, MatchedPaths = [At("swap")], IsSelected = true
+        }]);
+        Assert(failedSwap.SkippedCount == 1 && failedSwap.SucceededCount == 0 && q.GetAllEntries().Count == 0 &&
+            File.ReadAllBytes(rollback).SequenceEqual(new byte[10]), "Failed manifest update discarded the only copy");
     }
 
     private sealed class TestVolumes : IMoverVolumeProbe
@@ -1693,5 +1715,17 @@ internal static class Program
         });
         await Blocked(() => mover.MoveWithJunctionAsync(src, parent, checkedTarget.VolumeId, progress), "卷标识", false);
         Assert(File.ReadAllText(sentinel) == "untouched", "Cleanup touched replacement volume");
+        volumes.Volumes[drive] = original;
+        parent = At("same-volume");
+        sentinel = Path.Combine(parent, "source", "replacement");
+        var replacedFolder = new MoverProgress(p =>
+        {
+            if (p.StepIndex != 3) return;
+            Directory.Move(Path.Combine(parent, "source"), At("previous-copy"));
+            Directory.CreateDirectory(Path.GetDirectoryName(sentinel)!);
+            File.WriteAllText(sentinel, "replacement folder");
+        });
+        await Blocked(() => mover.MoveWithJunctionAsync(src, parent, replacedFolder), "目标目录已变化", false);
+        Assert(File.ReadAllText(sentinel) == "replacement folder", "Cleanup touched a same-volume replacement");
     }
 }

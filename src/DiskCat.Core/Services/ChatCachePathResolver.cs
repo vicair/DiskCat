@@ -177,6 +177,21 @@ internal sealed class ChatCachePathResolver(ChatConfigSources sources, string ap
 
     private bool Accessible(string path, bool file = false, bool allowTemp = false)
     {
+        return IsAccessiblePath(path, appDataDir, file, allowTemp);
+    }
+
+    internal static bool CanClean(string path, string appDataDir)
+    {
+        var temp = PathGuard.IsWeChatTemp(path);
+        if (!IsAccessiblePath(path, appDataDir, false, temp)) return false;
+        var account = Path.GetDirectoryName(path);
+        return account is not null &&
+            (!IgnoreCase.Equals(Path.GetFileName(Path.GetDirectoryName(account)), ModernRoot) ||
+                PathGuard.HasSafeChain(Path.Combine(account, "db_storage")));
+    }
+
+    private static bool IsAccessiblePath(string path, string appDataDir, bool file, bool allowTemp)
+    {
         try
         {
             return PathGuard.TryLocalPath(path, out var local) &&

@@ -152,7 +152,8 @@ public sealed class RuleCleanerService
             }
         }
 
-        if (validPaths.Any(derived.ContainsKey) || derived.Keys.Any(CoversParent))
+        result.DerivedChatPaths.UnionWith(validPaths.Where(derived.ContainsKey));
+        if (result.DerivedChatPaths.Count > 0 || derived.Keys.Any(CoversParent))
         {
             if (rule.Risk < RiskLevel.Moderate) rule.Risk = RiskLevel.Moderate;
             rule.DefaultSelected = false;
@@ -215,6 +216,11 @@ public sealed class RuleCleanerService
                     }
 
                     var root = match.MatchedPaths[ri];
+                    if (match.DerivedChatPaths.Contains(root) && !ChatCachePathResolver.CanClean(root, _store.BaseDirectory))
+                    {
+                        totalSummary.SkippedCount += match.PathItemCounts.GetValueOrDefault(root, 1);
+                        continue;
+                    }
                     if (match.VerifiedTempFiles.TryGetValue(root, out var scanned))
                     {
                         if (!PathGuard.HasSafeChain(root) || IsPathExcludedOrProtected(root, match.Rule, allowTemp: true))
@@ -253,26 +259,13 @@ public sealed class RuleCleanerService
 
                     if (match.Rule.CleanContentsOnly && Directory.Exists(root))
                     {
-                        // Fast path: if the whole cache directory has NO protected descendants, attempt O(1) atomic
-                        // same-volume move + instant empty folder recreate (handles 50,000 tiny cache files in <1ms!).
-                        bool hasProtected;
+                        // Check the rule exclusions and hard guards in one walk before the atomic rename.
                         try
-                        {
-                            hasProtected = ContainsProtectedDescendant(root, match.Rule, ct);
-                        }
-                        catch (OperationCanceledException)
-                        {
-                            cancelledDuringRule = true;
-                            totalSummary.WasCancelled = true;
-                            totalSummary.RemainingCount += (match.MatchedPaths.Count - ri);
-                            break;
-                        }
-
-                        if (!hasProtected)
                         {
                             long? preSize = match.PathSizes.TryGetValue(root, out var s) ? s : null;
                             var swapped = _quarantine.TryAtomicQuarantineContentsOfDirectory(
-                                root, moduleName, match.Rule.Name, preSize, out _);
+                                root, moduleName, match.Rule.Name, preSize, p => IsExcluded(p, match.Rule),
+                                ct, out var allowFallback, out var error);
                             if (swapped is not null)
                             {
                                 totalSummary.SucceededCount++;
@@ -280,6 +273,19 @@ public sealed class RuleCleanerService
                                 totalSummary.SucceededPaths.Add(root);
                                 continue;
                             }
+                            if (!allowFallback)
+                            {
+                                totalSummary.SkippedCount++;
+                                totalSummary.Failures.Add(new OperationItemFailure { Path = root, Reason = error ?? "目录隔离未完成" });
+                                continue;
+                            }
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            cancelledDuringRule = true;
+                            totalSummary.WasCancelled = true;
+                            totalSummary.RemainingCount += (match.MatchedPaths.Count - ri);
+                            break;
                         }
 
                         // Fallback: directory contains protected descendants, is locked by a running app,
