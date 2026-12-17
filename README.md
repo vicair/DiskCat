@@ -23,7 +23,7 @@
 
 | 版本 / 形态 | 适用场景 | 体积参考 | 目标环境依赖 |
 | :--- | :--- | :--- | :--- |
-| **独立单文件绿色版（推荐跨机分发）** | 直接发给其他 Win10/Win11 电脑开箱即用 | 约 **64.6 MB**（单个 `DiskCat.exe`） | **零外部依赖**（Windows 10 1809+ / Windows 11 x64，无需 .NET / VC++ / WebView2） |
+| **独立单文件绿色版（推荐跨机分发）** | 通过 `.zip` 分发，解压即用，适合直接发给其他 Win10/Win11 电脑 | 压缩包约 **58.8 MB**（`DiskCat-v<版本>-win-x64.zip`，解压后单个 `DiskCat.exe` 约 **64.6 MB**） | **零外部依赖**（Windows 10 1809+ / Windows 11 x64，无需 .NET / VC++ / WebView2） |
 | **轻量依赖版** | 本机自用或已安装 .NET 11 的开发机 | 约 **452 KB**（5 个文件） | 需预装 **`.NET 11 Windows Desktop Runtime (x64)`** |
 
 - **单文件版首次启动提示**：首次启动会自动向 `%TEMP%\.net\DiskCat\` 解包内置运行时组件（约 1~2 秒），后续直接复用缓存秒开。
@@ -80,7 +80,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\src\build-release.ps1 -Mod
 powershell -NoProfile -ExecutionPolicy Bypass -File .\src\build-release.ps1 -Mode Standalone
 
 # 5. 发布产物通过 GitHub Releases 分发
-gh release create v1.1.0 .\src\publish-standalone\DiskCat.exe --generate-notes
+gh release create v1.1.0 .\src\publish-standalone\DiskCat-v1.1.0-win-x64.zip --generate-notes
 ```
 
 ## AI 辅助开发与协作说明
