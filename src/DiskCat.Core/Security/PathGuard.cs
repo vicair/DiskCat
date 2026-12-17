@@ -320,10 +320,10 @@ public static class PathGuard
     // Trailing dots/spaces and DOS short aliases can refer to a different protected long name.
     private static bool AmbiguousSegment(string part)
     {
-        int tilde = part.LastIndexOf('~');
+        var stem = Path.GetFileNameWithoutExtension(part);
+        int tilde = stem.LastIndexOf('~');
         return part.EndsWith('.') || part.EndsWith(' ') ||
-            (tilde > 0 && tilde + 1 < part.Length && char.IsAsciiDigit(part[tilde + 1]) &&
-                Path.GetFileNameWithoutExtension(part).Length <= 8);
+            (stem.Length <= 8 && tilde > 0 && tilde + 1 < stem.Length && char.IsAsciiDigit(stem[tilde + 1]));
     }
 
     // Check from the root down. Only a missing suffix is allowed for a proposed destination.
@@ -333,19 +333,24 @@ public static class PathGuard
         {
             var root = Path.GetPathRoot(path);
             if (string.IsNullOrEmpty(root) || !Path.IsPathFullyQualified(path)) return false;
+            if ((File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0) return false;
+            var parts = path[root.Length..].Split(['\\', '/'], StringSplitOptions.RemoveEmptyEntries);
             var current = root;
-            foreach (var part in path[root.Length..].Split('\\', StringSplitOptions.RemoveEmptyEntries).Prepend(""))
+            for (int i = 0; i < parts.Length; i++)
             {
-                if (AmbiguousSegment(part)) return false;
+                var part = parts[i];
+                if (part.EndsWith('.') || part.EndsWith(' ')) return false;
                 current = Path.Combine(current, part);
                 FileAttributes attrs;
                 try { attrs = File.GetAttributes(current); }
                 catch (IOException ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
                 {
-                    return allowMissing && current != root;
+                    return allowMissing && !parts.Skip(i).Any(AmbiguousSegment);
                 }
                 if ((attrs & FileAttributes.ReparsePoint) != 0) return false;
-                if ((attrs & FileAttributes.Directory) == 0 && (directory || current != path)) return false;
+                // A real name such as notes~1 is safe only if it is the long name on disk.
+                if (AmbiguousSegment(part) && !Win32Native.MatchesLongName(current, part)) return false;
+                if ((attrs & FileAttributes.Directory) == 0 && (directory || i != parts.Length - 1)) return false;
             }
             return true;
         }
@@ -354,6 +359,7 @@ public static class PathGuard
 
     internal static bool IsWeChatTemp(string path)
     {
+        path = Normalize(path);
         if (!path.Contains(@"\xwechat_files\", StringComparison.OrdinalIgnoreCase)) return false;
         var parts = path.Split('\\');
         for (int i = 0; i + 2 < parts.Length; i++)

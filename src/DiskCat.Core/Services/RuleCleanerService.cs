@@ -586,16 +586,21 @@ public sealed class RuleCleanerService
         var expanded = Environment.ExpandEnvironmentVariables(rawPattern.Trim());
         if (string.IsNullOrWhiteSpace(expanded)) return [];
 
-        if (!expanded.Contains('*') && !expanded.Contains('?'))
+        int wildcard = expanded.IndexOfAny(['*', '?']);
+        if (wildcard < 0)
         {
             try { return PathGuard.HasSafeChain(Path.GetFullPath(expanded), directory: false) ? [expanded] : []; }
             catch (Exception ex) when (ex is IOException or ArgumentException or NotSupportedException) { return []; }
         }
 
-        var root = Path.GetPathRoot(expanded);
-        if (string.IsNullOrEmpty(root)) return [];
-
-        var relative = expanded[root.Length..];
+        // Windows may supply an 8.3 TEMP. Expand only the literal prefix before checking its chain.
+        if (!Path.IsPathFullyQualified(expanded)) return [];
+        int prefixLength = expanded.LastIndexOfAny(['\\', '/'], wildcard) + 1;
+        if (prefixLength < (Path.GetPathRoot(expanded)?.Length ?? 0)) return [];
+        string root;
+        try { root = Path.GetFullPath(expanded[..prefixLength]); }
+        catch (Exception ex) when (ex is IOException or ArgumentException or NotSupportedException) { return []; }
+        var relative = expanded[prefixLength..];
         var segments = relative.Split(['\\', '/'], StringSplitOptions.RemoveEmptyEntries);
 
         var currentMatches = new List<string> { root };

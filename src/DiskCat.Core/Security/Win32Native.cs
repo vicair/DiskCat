@@ -172,6 +172,18 @@ public static partial class Win32Native
         }
     }
 
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetLongPathNameW(string path, StringBuilder longPath, uint capacity);
+
+    internal static bool MatchesLongName(string path, string segment)
+    {
+        // Ancestors have already been checked. A longer result cannot match this segment.
+        var buffer = new StringBuilder(path.Length + 1);
+        uint length = GetLongPathNameW(path, buffer, (uint)buffer.Capacity);
+        return length > 0 && length < buffer.Capacity &&
+            string.Equals(Path.GetFileName(buffer.ToString()), segment, StringComparison.OrdinalIgnoreCase);
+    }
+
     public static bool TryGetFreeDiskSpace(string directoryPath, out long freeBytesAvailable, out long totalBytes)
     {
         freeBytesAvailable = 0;

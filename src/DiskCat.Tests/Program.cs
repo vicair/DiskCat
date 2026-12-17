@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text;
 using DiskCat.Core.Models;
 using DiskCat.Core.Security;
@@ -1501,6 +1502,39 @@ internal static class Program
         Assert((await Scan()).All(m => m.MatchedPaths.All(p => !p.StartsWith(qqRoot))), "Custom rules triggered derivation");
     }
 
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetShortPathNameW(string path, StringBuilder shortPath, uint capacity);
+
+    private static void TestShortTempPattern()
+    {
+        // The system temp volume may support 8.3 names even when the workspace volume does not.
+        var temp = Directory.CreateTempSubdirectory("DiskCat_LongTemp_");
+        var sample = Path.Combine(temp.FullName, "probe.tmp");
+        try
+        {
+            File.WriteAllText(sample, "short path rule");
+            var buffer = new StringBuilder(32768);
+            var length = GetShortPathNameW(temp.FullName, buffer, (uint)buffer.Capacity);
+            Assert(length > 0 && length < buffer.Capacity, "Unable to query temporary directory short name");
+            string shortTemp = buffer.ToString();
+            if (Path.GetFileName(shortTemp).Equals(temp.Name, StringComparison.OrdinalIgnoreCase))
+            {
+                Console.WriteLine("[SKIP] #17 TEMP volume did not assign an 8.3 alias");
+                return;
+            }
+            Assert(!PathGuard.HasSafeChain(shortTemp), "A real 8.3 alias must fail the literal chain check");
+            var matches = RuleCleanerService.ExpandPattern(Path.Combine(shortTemp, "*.tmp"));
+            Assert(matches.Count == 1 && string.Equals(PathGuard.Normalize(sample), matches.Single(), StringComparison.OrdinalIgnoreCase),
+                "Wildcard expansion must normalize the short TEMP prefix to the actual long path");
+            Console.WriteLine("[INFO] #17 real TEMP short alias and wildcard verified");
+        }
+        finally
+        {
+            File.Delete(sample);
+            temp.Delete();
+        }
+    }
+
     private static async Task TestChatProtection(string sandbox)
     {
         var root = Path.Combine(sandbox, "chat17");
@@ -1508,6 +1542,25 @@ internal static class Program
         var store = new AppDataStore(At("app"));
         var q = new QuarantineService(store);
         var cleaner = new RuleCleanerService(store, q, new(At("profile"), At("docs"), At("common"), At("roam"), () => null));
+        Assert(PathGuard.IsWeChatTemp("D:/xwechat_files/wxid_1/temp") &&
+            PathGuard.IsWeChatTemp("D:/xwechat_files/wxid_1/temp/doc.tmp"), "Forward slash WeChat temp guard");
+        var disguised = At(@"DB_STO~1.A~B\data");
+        Assert(!PathGuard.TryLocalPath(disguised, out _) && !PathGuard.HasSafeChain(disguised, allowMissing: true),
+            "A tilde in the extension must not mask the DOS alias in the stem");
+        var notes = At("notes~1");
+        var draft = Sample(Path.Combine(notes, "draft~1.tmp"));
+        Sample(Path.Combine(notes, "copy.tmp"));
+        Assert(PathGuard.HasSafeChain(notes) && PathGuard.HasSafeChain(draft.Replace('\\', '/'), directory: false),
+            "A real long name containing ~1 must not be blocked");
+        var duplicates = await new DuplicateFinderService(store).FindDuplicatesAsync(notes, 1);
+        Assert(duplicates.Single().Files.Any(f => f.FullPath == draft), "Real ~1 name missing from duplicate results");
+        foreach (var literal in new[] { draft, notes })
+        {
+            var entry = q.MoveToQuarantine(literal, "test", "literal long name", out var error);
+            Assert(entry is not null && q.RestoreEntries([entry.Id]).SucceededCount == 1 && File.Exists(draft),
+                $"Real long name failed quarantine round trip: {error}");
+        }
+        TestShortTempPattern();
         var ini = Sample(At(@"roam\Tencent\xwechat\config\save.ini"));
         File.WriteAllText(ini, At("data"));
         const string account = @"data\xwechat_files\wxid_demo";
@@ -1532,6 +1585,8 @@ internal static class Program
         Win32Native.CreateJunction(At(account + @"\cache\link"), At("outside"));
         Win32Native.CreateJunction(At(@"data\xwechat_files\other"), At(account));
         Win32Native.CreateJunction(At(@"alias"), At("data"));
+        Assert(!PathGuard.HasSafeChain(At(@"alias\xwechat_files\wxid_demo\cache").Replace('\\', '/')),
+            "Forward slash paths must still reject junction ancestors");
         File.WriteAllText(Sample(At(@"roam\Tencent\xwechat\config\unsafe.ini")), At("alias"));
         foreach (var path in new[] { secret, db, At("parent"), At(account), At(account + @"\cache"), At("data"), good,
                      At(account + @"\temp"), At(account + @"\cache\link\nested"), At(@"alias\xwechat_files\wxid_demo\cache") })
