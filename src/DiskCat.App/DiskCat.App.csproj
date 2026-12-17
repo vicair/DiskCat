@@ -8,7 +8,7 @@
     <AssemblyName>DiskCat</AssemblyName>
     <RootNamespace>DiskCat.App</RootNamespace>
     <LangVersion>latest</LangVersion>
-    <Version>1.0.0</Version>
+    <Version>1.1.0</Version>
     <Product>DiskCat 喵盘管家</Product>
     <Description>Windows 轻量仪表盘磁盘管家（隔离区优先安全清理）</Description>
     <Copyright>Copyright © 2026 DiskCat 喵盘管家</Copyright>
