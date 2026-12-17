@@ -7,10 +7,9 @@
 
 ## 1. 基本信息
 
-- **最后更新** 2026-12-17
-- **当前阶段** v1.1 分支 2，席位 2 已修复 QA Round 1 勾选的 11 项，待席位 4 只读收敛复验（QA Round 2 · Mode B）。
-- **分支与范围** `feat/chat-paths-mover-guard`，原规格 `c9323a5`，本轮源码基线 `0e252ce`（`2b03b97` 只更新文档），修复后源码 `656da02`。均为本地提交，未合并、推送或发布。
-- **验收入口** [已确认规格 1B + 2A](./specs/chat-paths-mover-guard.md) · [独立验收剧本](../prompts/qa-acceptance.md) · [验收清单](./ACCEPTANCE_CHECKLIST.md)
+- **最后更新**：`2026-12-17`
+- **当前阶段**：`v1.1.0 已完成全流程开发、两轮独立 QA 验收与签收，feat/chat-paths-mover-guard 已按 --no-ff 合入 main（0b11580），升版 1.1.0（1bb7dd0）、main CI（Run #49995983523，1m21s）全绿，并已正式发布 GitHub Release v1.1.0`
+- **当前版本 / 分支**：`v1.1.0 / main（发布基线 1bb7dd0）`
 - **目标平台与运行环境**：`Windows 10 (1809+) / Windows 11 x64（C# / .NET 11.0 WPF，零外部 NuGet 依赖；本机 SDK 11.0.100）`
 
 ---
@@ -22,11 +21,11 @@
 | 模块 / 路径 | 职责说明 | 当前状态 |
 | :--- | :--- | :--- |
 | `src/DiskCat.slnx` | 统一解决方案，串联 Core / App / Tests 三个工程 | 已完成 |
-| `src/DiskCat.Core/` | 核心引擎：Win32 P/Invoke（NTFS Junction / 空间 / UAC / 唤起已有窗口）、`PathGuard` 安全护栏、`AppDataStore` 原子持久化、默认清理规则库与 7 大核心服务（空间扫描、隔离区、规则清理与 WSL `.vhdx` 压缩脚本、5 步无损搬家、快照对比、三级漏斗查重、磁盘与 SMART 健康） | 已完成 |
-| `src/DiskCat.App/` | WPF 仪表盘桌面端（生成 `DiskCat.exe`）：9 功能视图（含【安全兜底 → 命中路径明细】）、双主题与 Win11 原生深色标题栏、主题持久化、单实例互斥锁与已开窗口唤回、未捕获异常 `crash.log` 兜底、矢量环形图/趋势图/0 延迟画布 Treemap 与零分配表格悬浮提示 `DataGridHoverTipController` | 已完成（v1.1 分支 1 已合入 `main`） |
-| `src/DiskCat.Tests/` | 独立控制台回归，保留 #1–15，新增聊天规则与防护 #16–17、搬家目标盘 #18–19 | 本地 19/19 通过 |
+| `src/DiskCat.Core/` | 核心引擎：Win32 P/Invoke（NTFS Junction / 空间 / UAC / 唤起已有窗口 / 卷 GUID 与存储属性探测）、`PathGuard` 安全护栏（含微信 4 `db_storage` 与 8.3 短名绕过拦截）、`MoverVolumeProbe` / `MoverTargetPolicy` 本地固定盘校验、`ChatCachePathResolver` 聊天迁移路径运行期派生、`AppDataStore` 原子持久化、默认清理规则库与 7 大核心服务 | 已完成 |
+| `src/DiskCat.App/` | WPF 仪表盘桌面端（生成 `DiskCat.exe`）：9 功能视图（含【安全兜底 → 命中路径明细】）、双主题与 Win11 原生深色标题栏、主题持久化、搬家目标盘动态推荐/校验与写事务互斥、单实例互斥锁与已开窗口唤回、`crash.log` 兜底、矢量环形图/趋势图/0 延迟画布 Treemap 与零分配表格悬浮提示 `DataGridHoverTipController` | 已完成（`v1.1.0` 已发布） |
+| `src/DiskCat.Tests/` | 独立控制台端到端自动化验证程序，覆盖 19 项真实 NTFS 沙盒场景（保留 #1–15，新增 #16–19 聊天迁移配置与防护、搬家目标盘策略与换卷保护） | 已完成（19/19 通过） |
 | `src/build-release.ps1` | 一键发布轻量依赖版（`src/publish/`）与跨机零依赖单文件绿色版（`src/publish-standalone/DiskCat.exe`），可选 `-RunTests` | 已完成 |
-| `.github/workflows/ci.yml` | Windows Release 构建与 E2E | 上次 main 通过 #49249424392，当前分支未跑远端 CI |
+| `.github/workflows/ci.yml` | GitHub Actions `windows-latest` 自动构建（`-warnaserror`）与 19 项 E2E 测试 | 已验证全绿（Run `#49995983523`） |
 
 ### 运行时持久化目录（位于 `%LOCALAPPDATA%\DiskCat\`，不入 Git）
 - `rules.json`（外置清理规则）、`settings.json`（主题等偏好）、`quarantine.json` & `Quarantine\`（C 盘同卷隔离区；非 C 盘在 `<Drive>:\.DiskCat_Quarantine\`）
@@ -34,29 +33,43 @@
 
 ---
 
-## 3. QA Round 1 勾选项与回归
+## 3. 最近一次验证与发布记录
 
-| QA 编号 | 提交 | 修改及验收证据 |
-| --- | --- | --- |
-| #1、#2、#7、#8 | `e1646a0` | #16 验证微信 4 同根去重、多个有效根冲突只保留标准根，微信 3 `MyDocument:` 不读旧注册表，持写句柄仍可读配置。QQ 无关数字目录不干扰标准布局，真实双布局仍拦截。 |
-| #6 | `e1646a0`、`656da02` | #17 验证原先忽略的文件不产生警告，新增、占用、变化和替换各有失败明细。账号标记消失时逐个报告已核验的临时文件。忽略路径仅随扫描结果保留在内存。 |
-| #3、#11 | `49e392d` | #17 验证扩展名中的波浪号不能掩盖 8.3 别名，真实 `draft~1.tmp` / `notes~1` 可查重、隔离、还原。验证正斜杠下微信临时目录与祖先 Junction 保护，真实短路径通配符命中长路径。 |
-| #4、#5、#9 | `296d9c8` | #18 覆盖残缺、带引号和未分配盘符的源输入、目标盘根目录提示、句柄选择和拒绝矩阵。#19 覆盖执行前拦截无效源，以及模拟 USB 目标拒绝新搬家但允许已有记录真实 NTFS 搬回。 |
-| #10 | `296d9c8` | 隔离 WPF 窗口模拟任务失败及弹框消息循环，排队的进度回调不再覆盖搬家、搬回失败文案。候选扫描保留无盘提示，迟到结果不覆盖搬回状态，按钮和写锁均恢复。 |
+- **编译检查**：`2026-12-17 main CI 全绿（Run #49995983523，1bb7dd0，耗时 1m21s）— dotnet build src/DiskCat.slnx -c Release -warnaserror（0 Error / 0 Warning）`
+- **自动化测试**：`2026-12-17 main CI（Run #49995983523，1bb7dd0）与本地普通 Windows 权限真实 NTFS 沙盒均实测通过 — DiskCat.Tests 19 / 19 PASSED（覆盖 #16 聊天迁移配置、#17 聊天库/8.3 短名/微信 4 临时文件隔离还原、#18 搬家推荐与手选矩阵、#19 搬家预检/掉盘/换卷保护，沙盒与 TEMP 零残留）`
+- **独立验收与最新 CI 状态**：`v1.1.0（分支 1 feat/cleaner-quarantine-ux 合入 ce269a4 + 分支 2 feat/chat-paths-mover-guard 合入 0b11580，升版 1bb7dd0）已完成两轮独立 QA 验收并签收，main CI（Run #49995983523，1m21s）全绿`
+- **最近发布产物**：`v1.1.0 已正式发布 — https://github.com/vicair/DiskCat/releases/tag/v1.1.0（DiskCat.exe 64.56 MB / 67,695,590 字节，ProductVersion: 1.1.0+1bb7dd0098b36b7bb3a4ff907b262ebaafda6241，SHA-256: c9abf57c01c35bb39b6d3491583463e826be357991ff451410132d0b8a3a7d44，已在隔离空目录完成首次解包启动与 WM_CLOSE 退出码 0 冒烟、零 crash.log）`
+- **测试边界说明**：实机普通权限与受限令牌已核验本机 NVMe 四卷探测；聊天配置、注册表读值、外接 USB 属性与部分 WPF 弹框使用脱敏合成样本与接口替身覆盖，未读取宿主机真实聊天库、未插拔实物 USB 盘（详见规格书 [docs/specs/chat-paths-mover-guard.md](./specs/chat-paths-mover-guard.md)）。
 
-## 4. 交给席位 4 · Mode B
+---
 
-**开发实测（2026-12-17，`656da02`）**
+## 4. 本轮改动摘要与待办事项
 
-- 按 [A2](../AGENTS.md) 运行 `dotnet build src/DiskCat.slnx -c Release -warnaserror`，0 错误、0 警告。`dotnet format whitespace src/DiskCat.slnx --no-restore --verify-no-changes` 和 `git diff --check` 均通过。
-- 普通 Windows 权限运行 `dotnet run --project src/DiskCat.Tests/DiskCat.Tests.csproj -c Release --no-build`，`PASSED: 19, FAILED: 0`。#17 输出 `real TEMP short alias and wildcard verified`，未跳过。输出目录 `_test_sandbox_*` 及系统 TEMP 的 `DiskCat_LongTemp_*`、`diskcat_qa2_*` 均为 0。
-- 两块 NVMe、C/D/E/F 四卷只读复核。修复前沙盒打开两个物理盘均返回 Win32 5，四卷均为 Unknown。修复后普通非管理员权限直接查询成功。沙盒及附加受限令牌（`IsTokenRestricted=True`）下物理盘仍返回 5，单区段卷句柄查询成功。三种环境四卷均为 `Nvme`、不可移除、非热插拔，目标子目录检查通过。
-- 本机隔离探针位于已忽略的 `.dotnet_home/qa-round1-probe/` 和 `.dotnet_home/qa-round1-ui/`。聊天配置为合成样本，注册表读值、USB 属性与 WPF 弹框均使用测试替身。未读取真实聊天库，未插拔实物 USB，未人工操作原生确认框。未打包或执行单文件冒烟。
+### 已完成：v1.1.0 全部 5 项规划需求落地并发布（汇总 Issue：[#1](https://github.com/vicair/DiskCat/issues/1)）
+- [x] **命中路径与明细透明化**（分支 1，`ce269a4`）：独立【安全兜底 → 命中路径明细】页、逐路径体积/条目数核查、资源管理器定位与清理后重扫同步。
+- [x] **一键取消全选**（分支 1，`ce269a4`）：「常见垃圾清理」与「开发与 AI 专清」顶部新增「取消全选」与运行期禁用防呆。
+- [x] **隔离区资源管理器定位**（分支 1，`ce269a4`）：「专属隔离区」支持「查看隔离区实体」与「定位原目录」（原目标缺失时回退最近存在父目录）。
+- [x] **QQ / 微信迁移路径识别与安全护栏**（分支 2，`0b11580`）：运行期按需识别迁移后的 QQ / TIM（`UserDataInfo.ini`）、微信 3（`3ebffe94.ini` 与注册表回退，遵循 `MyDocument:`）与微信 4（`xwechat_files` 的 `cache` 与逐文件身份/占用核验的 `temp`），不改写有效 `rules.json`；全入口硬保护 `db_storage` 本体及后代，拦截 8.3 短名绕过并放行真实 `~1` 长文件名。
+- [x] **C 盘无损搬家目标盘校验与状态稳定**（分支 2，`0b11580`）：`MoverTargetPolicy` / `MoverVolumeProbe` 基于 Win32 卷 GUID、存储总线与热插拔属性校验本地固定盘（支持普通权限与受限令牌单区段卷句柄回退），拦截外接 USB/可移除/热插拔/网络盘/盘符根目录与不明设备，全程复核卷与新建目录标识，保留已有记录搬回能力并修复异步状态竞态。
+- [x] **正式发布 `v1.1.0` 单文件绿色版**（`1bb7dd0` / Tag `v1.1.0`）：双形态构建验证，跨机单文件 `DiskCat.exe` 隔离空目录冒烟通过并发布 GitHub Release。
 
-**复验入口** 按 [QA 剧本 Mode B](../prompts/qa-acceptance.md) 只读核对 `git diff 0e252ce..656da02 -- src` 及上表 11 项。复跑构建与测试，重点确认短路径、拒绝访问回退的边界和模态期间的状态。按 R10 先列证据，未经开发者签收不合并、不发版。
+### P0 / P1（优先阻塞项）
+- 无（`v1.1.0` 已全部闭环并发布）。
 
-## 5. 历史基线与后续
+### 后续收尾与迭代候选
+- [ ] 由开发者人工核对并决定是否关闭 [Issue #1](https://github.com/vicair/DiskCat/issues/1)（v1.1 规划 5 项需求已全部落地发版），并按需清理已合入 `main` 的本地特性分支（`feat/cleaner-quarantine-ux`、`feat/chat-paths-mover-guard`）。
+- [ ] 规则库持续扩充（国产常用软件、游戏启动器着色器、更多 AI 工具缓存）。
+- [ ] 为常见 Windows / AppData 陌生大目录补充内置中文用途与安全建议说明库。
+- [ ] 可选定期静默快照机制（让仪表盘趋势图与暴涨对比自动累积历史点）。
 
-- v1.1 分支 1（命中路径明细、取消全选、隔离区定位）已合入 `main@ce269a4`。本分支对应 [Issue #1](https://github.com/vicair/DiskCat/issues/1) 的需求 4、5，保持现有持久化格式和零外部 NuGet 依赖。
-- 签收后再由席位 4 根据授权合并、打包和发布，席位 6 统一同步 README、CI 标签和发布事实。候选后续工作包括扩充规则库、常见大目录说明、定期快照。
-- **最近发布产物**：`v1.0.0 已正式发布 — https://github.com/vicair/DiskCat/releases/tag/v1.0.0（DiskCat.exe 64.54 MB，SHA-256: a5ac28fdafaefb75ce323c74f4b7d30561120c119f3f11f8b771d31df585e012，ProductVersion: 1.0.0+ba83fa9a，已通过隔离空目录冒烟；本轮无新 Release）`
+---
+
+## 5. 下一会话接手建议
+
+1. **优先推进（基于最新 `main` 规划下一阶段）**：
+   - 如开启 `v1.2` 新需求或跨模块改动，按 7 席流程先从席位 1（[@prompts/feature-spec.md](../prompts/feature-spec.md)）冻结规格书再切分支开发；
+   - 如需定期清理协作规则或历史交接/分支，可独立运行席位 7（[@prompts/repo-governance.md](../prompts/repo-governance.md)）。
+2. **特别注意（防踩坑）**：
+   - **受限终端沙盒**：`dotnet build` 须按 [AGENTS.md](../AGENTS.md) 修正案 `A2` 配置环境变量与参数；`DiskCat.Tests` 中第 2、5、11、15、17、19 项测试会创建 NTFS Junction（受限沙盒返回 `Win32=5`），完整 19/19 回归须在非沙盒普通 Windows 权限下执行。
+   - **安全护栏与设备探测**：任何改动不得削弱 `A3`、`A4`、`A5` 与 [docs/DECISIONS.md](./DECISIONS.md) 中的 `ADR-002`、`ADR-006`、`ADR-007`。
+   - **单文件打包**：严格遵循 `A1` 与 `ADR-003`，每次发版前须将跨机单文件 `DiskCat.exe` 拷贝至隔离空目录冒烟验证。

@@ -64,3 +64,17 @@
 - **背景**：在完成 `v1.0.0` 两轮独立 QA 验收、CI 联调与发版后，原有「开发 + 验收」双剧本虽已实现编码与挑刺隔离，但在复杂功能前置摸底（避免热点文件并行写冲突与持久化不兼容）、一轮深度挑刺与二轮收敛签收分离、先在干净 `HEAD` 发 Tag 再补齐文档的防错顺序，以及高频事实同步与低频规范治理的职责边界上仍缺少显式约束。
 - **决策**：保持 `AGENTS.md` 轻量化总规（`R12`）不膨胀，在 `prompts/` 下扩展为「版本流水线 4 席（Spec / Dev / QA R1 / QA R2 & Ship）+ 总控与保障 3 席（项目外总顾问 / Docs Sync / Repo Governance）」的 7 席剧本体系，并以 `prompts/README.md` 作为总览索引；明确各席位写入权限边界、热点文件单点接线策略、先发 Release 再跑 Docs Sync 的顺序门禁，以及小改动可缩减至 2–3 席的弹性规则。
 - **权衡与后果**：新增 4 份轻量剧本（每份 40–55 行），略微增加 `prompts/` 文件数，但各会话按需加载对应剧本不会稀释常驻上下文，同时有效消除了多 Agent 写冲突、二轮 QA 发散与发版文档失步风险。
+
+### ADR-006：聊天迁移路径采用运行期只读派生，并对微信 4 `temp` 与 `db_storage` 实施纵深保护
+- **日期**：`2026-12-17`
+- **状态**：`已采纳`
+- **背景**：默认规则模板固定写在 `%USERPROFILE%\Documents` 下且 `AppDataStore.LoadRules` 直接保留用户已保存的有效 `rules.json`；若改写持久化规则会破坏已有配置或将个人账号路径落盘，而微信 4 的 `xwechat_files\<账号>\temp` 紧邻 `db_storage` 数据库目录且可能包含活跃或非临时文件。
+- **决策**：保持 `rules.json` 持久化契约不变，在 `RuleCleanerService` 扫描阶段由 `ChatCachePathResolver` 运行期按需只读读取 QQ / TIM（`UserDataInfo.ini`）、微信 3（`3ebffe94.ini` 及注册表回退，遵循 `MyDocument:`）与微信 4（`xwechat\config\*.ini`）配置并派生存在且安全的缓存目录；在 `PathGuard` 与扫描、清理、隔离、查重、搬家全入口硬保护 `db_storage` 本体及后代并拦截 8.3 短名别名绕过（放行硬盘真实 `~1` 长文件名）；对微信 4 `temp` 禁用整目录换壳，改为清理前逐文件复核身份、大小、修改时间、路径边界与独占可用性。
+- **权衡与后果**：不污染或回写用户 `rules.json`、不扫描全盘、无额外持久化文件；代价是每次扫描需轻量读取客户端配置，且配置歧义或正在写入的临时文件会保守跳过。
+
+### ADR-007：C 盘无损搬家目标盘采用基于 Win32 硬件属性与卷 GUID 的默认拒绝（Fail-Closed）策略
+- **日期**：`2026-12-17`
+- **状态**：`已采纳`
+- **背景**：Windows 的 `GetDriveTypeW` 常将部分外接 USB 硬盘报告为 `DRIVE_FIXED`，仅靠盘符类型无法阻止将目录通过 NTFS Junction 搬至可拔插设备；同时在普通权限或受限令牌下打开 `\\.\PhysicalDriveN` 可能返回 `ERROR_ACCESS_DENIED`。
+- **决策**：引入独立 Core 服务 `MoverTargetPolicy` 与 `WindowsMoverVolumeProbe`，按卷 GUID（`\\?\Volume{...}`）查询 `STORAGE_DEVICE_DESCRIPTOR` 总线类型（仅放行 `Ata / Sata / Nvme / Sas / Raid / Ufs`）与 `STORAGE_HOTPLUG_INFO`，仅在确认单区段映射且物理盘打开返回 `ERROR_ACCESS_DENIED` 时回退至该卷句柄查询；对新搬家（自动推荐、手选及 Core 直接调用）一律默认拒绝外接 USB、可移除、热插拔、网络盘、盘符根目录及属性缺失/截断/冲突设备，并在搬家全流程持续复核卷 GUID 与新建目录文件标识；同时保留已有记录的 `MoveBackAsync` 搬回恢复能力。
+- **权衡与后果**：彻底防止跨盘换卷误清半成品及外接盘拔出导致联接失效，支持普通权限后台探测无需提权；代价是不回报标准总线或热插拔属性的虚拟盘与部分特殊内置盘会被保守拦截。

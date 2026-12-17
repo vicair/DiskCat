@@ -6,9 +6,9 @@
 
 1. **轻量化仪表盘总览**：各逻辑盘环形容量卡片、物理盘 SMART 健康指标、C 盘可用空间变化趋势图、隔离区与累计释放统计，支持浅色/深色双主题（含 Win11 原生深色标题栏，重启持久化）。
 2. **空间占用分析**：基于 Win32 原生枚举的多线程高速扫描（严格跳过 NTFS Reparse Point / Junction 防止死循环与体积重复统计），支持交互式矩形树图（Treemap）0 延迟悬浮卡片点击下钻及全盘 Top 200 大目录/大文件排行。
-3. **常见垃圾清理（外置 `rules.json`）**：覆盖系统临时目录、显卡着色器缓存、崩溃转储、主流浏览器缓存及微信/QQ/飞书/钉钉缓存（硬编码避开聊天记录数据库本体），支持一键**取消全选**与跳转**「命中路径明细」**逐路径核查并在资源管理器中打开定位；规则存放于 `%LOCALAPPDATA%\DiskCat\rules.json`，随时可扩展或重置。
+3. **常见垃圾清理（外置 `rules.json`）**：覆盖系统临时目录、显卡着色器缓存、崩溃转储、主流浏览器缓存及微信/QQ/飞书/钉钉缓存（运行期自动识别迁移后的 QQ / TIM 与微信 3/4 缓存路径，全入口硬编码保护 `Msg` / `db_storage` 等聊天记录数据库并拦截 8.3 短名绕过），支持一键**取消全选**与跳转**「命中路径明细」**逐路径核查并在资源管理器中打开定位；规则存放于 `%LOCALAPPDATA%\DiskCat\rules.json`，随时可扩展或重置。
 4. **开发与 AI 缓存专清**：集中识别 `pip / uv / conda / npm / pnpm / yarn / NuGet / Cargo / Gradle / Maven`、HuggingFace / PyTorch / Whisper / Ollama 模型及 VS Code / Cursor / Windsurf / JetBrains 缓存，支持一键**取消全选**与**命中路径明细**透明核查，并提供 Docker / WSL2 `.vhdx` 虚拟磁盘体积检测与安全压缩脚本。
-5. **C 盘大目录无损搬家（NTFS Junction）**：5 步事务化流程（空间与安全预检 → 完整复制并校验文件数/字节数 → 重命名原目录检测进程占用 → 原位建立 NTFS Junction 联接 → 旧原目录归档至隔离区），失败自动回滚，随时支持一键无损搬回原位。
+5. **C 盘大目录无损搬家（NTFS Junction）**：内置本地固定盘识别与目标盘防呆（优先推荐非系统 NTFS 本地固定盘，拦截外接 USB/可移除/热插拔/网络盘及不明设备，全程复核卷标识），执行 5 步事务化流程（空间与安全预检 → 完整复制并校验文件数/字节数 → 重命名原目录检测进程占用 → 原位建立 NTFS Junction 联接 → 旧原目录归档至隔离区），失败自动回滚，随时支持一键无损搬回原位。
 6. **体积快照对比**：GZip 轻量压缩记录目录树体积快照，任选两次快照按净增长倒序对比，精准定位最近暴涨的文件夹。
 7. **重复文件扫描与清理**：三级漏斗（精确文件大小 → 首/中/尾 4KB 局部哈希 → 流式全量 SHA-256），支持按「保留最新 / 保留最早 / 保留最短路径」自动勾选副本。
 8. **全局安全核心 — 专属隔离区（Quarantine Vault）**：
@@ -23,7 +23,7 @@
 
 | 版本 / 形态 | 适用场景 | 体积参考 | 目标环境依赖 |
 | :--- | :--- | :--- | :--- |
-| **独立单文件绿色版（推荐跨机分发）** | 直接发给其他 Win10/Win11 电脑开箱即用 | 约 **64.5 MB**（单个 `DiskCat.exe`） | **零外部依赖**（Windows 10 1809+ / Windows 11 x64，无需 .NET / VC++ / WebView2） |
+| **独立单文件绿色版（推荐跨机分发）** | 直接发给其他 Win10/Win11 电脑开箱即用 | 约 **64.6 MB**（单个 `DiskCat.exe`） | **零外部依赖**（Windows 10 1809+ / Windows 11 x64，无需 .NET / VC++ / WebView2） |
 | **轻量依赖版** | 本机自用或已安装 .NET 11 的开发机 | 约 **452 KB**（5 个文件） | 需预装 **`.NET 11 Windows Desktop Runtime (x64)`** |
 
 - **单文件版首次启动提示**：首次启动会自动向 `%TEMP%\.net\DiskCat\` 解包内置运行时组件（约 1~2 秒），后续直接复用缓存秒开。
@@ -49,10 +49,10 @@ DiskCat/
 │   ├── DiskCat.slnx            # 解决方案文件
 │   ├── DiskCat.Core/           # 核心引擎、安全护栏、Win32 P/Invoke 与原子持久化
 │   ├── DiskCat.App/            # WPF 仪表盘桌面端（生成 DiskCat.exe）
-│   ├── DiskCat.Tests/          # 15 项真实 NTFS 沙盒端到端回归测试
+│   ├── DiskCat.Tests/          # 19 项真实 NTFS 沙盒端到端回归测试
 │   ├── build-release.ps1       # 一键构建与双形态打包脚本
 │   └── NuGet.config            # NuGet 源配置
-├── docs/                       # 交接状态、架构决策与通用验收清单
+├── docs/                       # 交接状态、架构决策、功能规格书与通用验收清单
 ├── prompts/                    # 7 席协作工作流与角色剧本索引（详见 prompts/README.md）
 └── AGENTS.md                   # 项目协作与质量总规（Single Source of Truth）
 ```
@@ -69,7 +69,7 @@ cd DiskCat
 # 2. 全量构建（0 Error / 0 Warning）
 dotnet build src/DiskCat.slnx -c Release -warnaserror
 
-# 3. 运行自动化端到端测试（15 项全覆盖，需普通 Windows 权限以允许创建 NTFS Junction）
+# 3. 运行自动化端到端测试（19 项全覆盖，需普通 Windows 权限以允许创建 NTFS Junction）
 dotnet run --project src/DiskCat.Tests/DiskCat.Tests.csproj -c Release
 
 # 4. 一键打包（输出至 src/publish/ 与 src/publish-standalone/，已被 .gitignore 忽略）
@@ -80,7 +80,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\src\build-release.ps1 -Mod
 powershell -NoProfile -ExecutionPolicy Bypass -File .\src\build-release.ps1 -Mode Standalone
 
 # 5. 发布产物通过 GitHub Releases 分发
-gh release create v1.0.0 .\src\publish-standalone\DiskCat.exe --generate-notes
+gh release create v1.1.0 .\src\publish-standalone\DiskCat.exe --generate-notes
 ```
 
 ## AI 辅助开发与协作说明
@@ -93,7 +93,7 @@ gh release create v1.0.0 .\src\publish-standalone\DiskCat.exe --generate-notes
 - **软件验收清单**：[docs/ACCEPTANCE_CHECKLIST.md](./docs/ACCEPTANCE_CHECKLIST.md)
 - **可复用 Agent 剧本（7 席总览入口）**：[prompts/README.md](./prompts/README.md)（涵盖功能计划 Spec、编码实现、一轮/二轮独立验收、GitHub 发版、推后文档同步与仓内规范治理）
 
-欢迎通过 Issue 反馈 Bug 或提出建议，提交 PR 前请先确认本地构建与 15 项 E2E 测试全部通过，并勾选 PR 模板检查项。
+欢迎通过 Issue 反馈 Bug 或提出建议，提交 PR 前请先确认本地构建与 19 项 E2E 测试全部通过，并勾选 PR 模板检查项。
 
 ## License
 
