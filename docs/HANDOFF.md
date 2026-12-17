@@ -57,6 +57,7 @@
 - 无（`v1.1.0` 已全部闭环并发布）。
 
 ### 后续收尾与迭代候选
+- [ ] **发版脚本 `.zip` 自动化打包改造（席位 2）**：由席位 2 更新 `src/build-release.ps1`，在 `Standalone` / `All` 模式下自动打包 `DiskCat-v<版本>-win-x64.zip`（内含 `DiskCat.exe`）并输出 `.zip` 与 `.exe` 双 `SHA-256`（对齐 [prompts/github-ops.md](../prompts/github-ops.md) 场景 D 规范）。
 - [ ] 由开发者人工核对并决定是否关闭 [Issue #1](https://github.com/vicair/DiskCat/issues/1)（v1.1 规划 5 项需求已全部落地发版），并按需清理已合入 `main` 的本地特性分支（`feat/cleaner-quarantine-ux`、`feat/chat-paths-mover-guard`）。
 - [ ] 规则库持续扩充（国产常用软件、游戏启动器着色器、更多 AI 工具缓存）。
 - [ ] 为常见 Windows / AppData 陌生大目录补充内置中文用途与安全建议说明库。

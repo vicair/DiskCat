@@ -59,7 +59,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\src\build-release.ps1 -Mod
 
 - **分支**：`feat/<主题>`、`fix/<主题>`、`docs/<主题>`、`chore/<主题>`。
 - **提交**：`feat:` / `fix:` / `refactor:` / `test:` / `docs:` / `chore:`。
-- **发版**：语义化 Tag（如 `v0.1.0`）+ `gh release create <tag> <产物路径> --generate-notes`。
+- **发版**：语义化 Tag（如 `v0.1.0`）+ `gh release create <tag> <压缩包路径> ...`（启用代码签名前优先分发 `DiskCat-v<版本号>-win-x64.zip`，勿直接裸传 `.exe`；完整流程与双 `SHA-256` 规范见 [prompts/github-ops.md](./prompts/github-ops.md)）。
 
 ---
 
