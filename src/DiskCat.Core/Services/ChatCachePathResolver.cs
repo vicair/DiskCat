@@ -123,15 +123,17 @@ internal sealed class ChatCachePathResolver(ChatConfigSources sources, string ap
                 var named = KnownRoot(path);
                 // Never enumerate a volume root. Reject a location with two possible account layouts.
                 bool direct = !PathGuard.IsDriveRoot(path) && !IgnoreCase.Equals(Path.GetFileName(path), folder)
-                    && Accessible(path) && Accounts(path, true, ct).Any();
+                    && Accessible(path) && Accounts(path, true, ct).Any(account =>
+                        Accessible(Path.Combine(account, "Image")) || Accessible(Path.Combine(account, "nt_qq")));
                 if (direct && named is null) roots.Add(path);
                 if (!direct && named is not null) roots.Add(named);
             }
         }
         else if (folder == LegacyRoot)
         {
-            var root = KnownRoot(ReadConfig(Path.Combine(sources.Roaming, @"Tencent\WeChat\All Users\config\3ebffe94.ini")));
-            if (root is null)
+            var configured = ReadConfig(Path.Combine(sources.Roaming, @"Tencent\WeChat\All Users\config\3ebffe94.ini"));
+            var root = KnownRoot(configured);
+            if (root is null && !IgnoreCase.Equals(configured, "MyDocument:"))
             {
                 try { root = KnownRoot(sources.ReadWeChatPath()); }
                 catch (Exception ex) when (ex is not OperationCanceledException) { }
@@ -143,11 +145,13 @@ internal sealed class ChatCachePathResolver(ChatConfigSources sources, string ap
             var config = Path.Combine(sources.Roaming, @"Tencent\xwechat\config");
             if (Accessible(config))
             {
+                var found = new HashSet<string>(IgnoreCase);
                 foreach (var ini in Enumerate(config, "*.ini", MaxConfigs))
                 {
                     ct.ThrowIfCancellationRequested();
-                    if (KnownRoot(ReadConfig(ini)) is { } root) roots.Add(root);
+                    if (KnownRoot(ReadConfig(ini)) is { } root) found.Add(root);
                 }
+                if (found.Count == 1) roots.Add(found.Single());
             }
         }
         return roots.Where(r => Accessible(r)).ToList();
@@ -209,7 +213,7 @@ internal sealed class ChatCachePathResolver(ChatConfigSources sources, string ap
         if (!Accessible(path, file: true)) return null;
         try
         {
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             if (stream.Length is <= 0 or > MaxConfigBytes) return null;
             byte[] data = new byte[stream.Length];
             stream.ReadExactly(data);

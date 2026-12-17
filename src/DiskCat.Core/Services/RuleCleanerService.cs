@@ -111,6 +111,8 @@ public sealed class RuleCleanerService
                         if (!IsPathExcludedOrProtected(file, rule, allowTemp: true) &&
                             Win32Native.CheckChatTemp(file) is { } stamp)
                             files[file] = stamp;
+                        else
+                            result.IgnoredTempPaths.Add(file);
                     }
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { continue; }
@@ -181,6 +183,12 @@ public sealed class RuleCleanerService
         return Task.Run(() =>
         {
             var totalSummary = new OperationSummary();
+            void Skip(string path, string reason, int count = 1)
+            {
+                totalSummary.SkippedCount += count;
+                totalSummary.Failures.Add(new OperationItemFailure { Path = path, Reason = reason });
+            }
+
             var activeMatches = selectedMatches
                 .Where(m => m.IsSelected && m.MatchedPaths.Count > 0)
                 .ToList();
@@ -218,14 +226,14 @@ public sealed class RuleCleanerService
                     var root = match.MatchedPaths[ri];
                     if (match.DerivedChatPaths.Contains(root) && !ChatCachePathResolver.CanClean(root, _store.BaseDirectory))
                     {
-                        totalSummary.SkippedCount += match.PathItemCounts.GetValueOrDefault(root, 1);
+                        Skip(root, "缓存目录或账号标记已变化，无法确认归属。", match.PathItemCounts.GetValueOrDefault(root, 1));
                         continue;
                     }
                     if (match.VerifiedTempFiles.TryGetValue(root, out var scanned))
                     {
                         if (!PathGuard.HasSafeChain(root) || IsPathExcludedOrProtected(root, match.Rule, allowTemp: true))
                         {
-                            totalSummary.SkippedCount += scanned.Count;
+                            Skip(root, "微信临时目录路径失效或已被安全规则排除。", scanned.Count);
                             continue;
                         }
                         try
@@ -239,7 +247,8 @@ public sealed class RuleCleanerService
                                     totalSummary.RemainingCount += match.MatchedPaths.Count - ri;
                                     break;
                                 }
-                                if (!scanned.ContainsKey(file)) totalSummary.SkippedCount++;
+                                if (!scanned.ContainsKey(file) && !match.IgnoredTempPaths.Contains(file))
+                                    Skip(file, "扫描后新增的文件，未纳入本次清理。");
                             }
                             if (cancelledDuringRule) break;
                             foreach (var (file, stamp) in scanned)
@@ -250,7 +259,7 @@ public sealed class RuleCleanerService
                         }
                         catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
                         {
-                            totalSummary.SkippedCount += scanned.Count;
+                            Skip(root, $"无法枚举微信临时目录，已保留原文件。{ex.Message}", scanned.Count);
                         }
                         continue;
                     }

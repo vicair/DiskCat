@@ -1425,7 +1425,8 @@ internal static class Program
         Sample(At(@"回退\WeChat Files\wxid_2\FileStorage\Temp\fallback"));
         var modernIni = Sample(At(@"roaming\Tencent\xwechat\config\path.ini"));
         File.WriteAllText(modernIni, At("迁移4"), Encoding.UTF8);
-        File.WriteAllText(Sample(At(@"roaming\Tencent\xwechat\config\second.ini")), At(@"迁移4\XWECHAT_FILES"));
+        var secondIni = Sample(At(@"roaming\Tencent\xwechat\config\second.ini"));
+        File.WriteAllText(secondIni, At(@"迁移4\XWECHAT_FILES"));
         File.WriteAllText(Sample(At(@"roaming\Tencent\xwechat\config\bad.ini")), At(@"坏配置\..\坏配置"));
         File.WriteAllText(Sample(At(@"roaming\Tencent\xwechat\config\big.ini")), At(@"坏配置") + new string(' ', 17000));
         File.WriteAllText(Sample(At(@"roaming\Tencent\xwechat\config\sub\hidden.ini")), At(@"坏配置"));
@@ -1442,7 +1443,9 @@ internal static class Program
         wx.PathPatterns.AddRange([At("custom"), At("CUSTOM"), custom]);
         store.SaveRules([qq, wx]);
         var before = File.ReadAllBytes(store.RulesFilePath);
-        var rows = await Scan();
+        List<RuleScanMatch> rows;
+        using (File.Open(oldIni, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
+            rows = await Scan();
         Assert(rows.Count == 2 && reads == 0, "Unique rows, valid ini must take priority over registry");
         foreach (var row in rows)
         {
@@ -1453,6 +1456,17 @@ internal static class Program
             Assert(!row.IsSelected && !row.Rule.DefaultSelected && row.Rule.Risk >= RiskLevel.Moderate, "Derived paths auto-selected");
         }
         Assert(before.SequenceEqual(File.ReadAllBytes(store.RulesFilePath)), "Valid rules.json was changed");
+        File.WriteAllText(secondIni, At("坏配置"));
+        var conflicted = (await Scan()).Single(r => r.Rule.Id == wx.Id);
+        Assert(conflicted.ItemCount == 7 && conflicted.MatchedPaths.All(p =>
+            !p.StartsWith(At("迁移4")) && !p.StartsWith(At("坏配置"))) &&
+            conflicted.MatchedPaths.Any(p => p.StartsWith(At("home"))) &&
+            conflicted.MatchedPaths.Any(p => p.StartsWith(At("文档"))), "Conflicting WeChat 4 roots affected standard paths");
+        File.WriteAllText(secondIni, At("迁移4"));
+        File.WriteAllText(oldIni, "mYdOcUmEnT:");
+        var standard = (await Scan()).Single(r => r.Rule.Id == wx.Id);
+        Assert(reads == 0 && standard.MatchedPaths.All(p => !p.StartsWith(At("回退"))),
+            "MyDocument: must not read stale registry settings");
         File.WriteAllText(oldIni, "D:");
         File.WriteAllText(ini, QqConfig(qqRoot, 1));
         wx.PathPatterns.RemoveAll(p => p.EndsWith(@"\Temp", StringComparison.OrdinalIgnoreCase));
@@ -1463,15 +1477,20 @@ internal static class Program
         wx.PathPatterns.Add(@"%USERPROFILE%\Documents\WeChat Files\*\FileStorage\Temp");
         var newRoot = At(@"新目录\Tencent Files");
         Sample(Path.Combine(newRoot, @"1212\Image\C2C\extra"));
+        Directory.CreateDirectory(At(@"新目录\2025"));
         File.WriteAllText(ini, QqConfig(At("新目录")));
         store.SaveRules([wx, qq]);
         again = await Scan();
         Assert(again.Single(r => r.Rule.Id == wx.Id).MatchedPaths.Any(p => p.StartsWith(At("回退"))) &&
             again.Single(r => r.Rule.Id == qq.Id).MatchedPaths.Any(p => p.StartsWith(newRoot)), "Fallback or named QQ root missed");
+        Sample(At(@"新目录\1234\nt_qq\nt_data\Pic\other"));
+        Assert((await cleaner.ScanRulesAsync([RuleCategory.ChatAppCache])).Single(r => r.Rule.Id == qq.Id)
+            .MatchedPaths.All(p => !p.StartsWith(At("新目录"))), "Two genuine QQ layouts must remain ambiguous");
+        int readsBeforeDisable = reads;
         File.WriteAllText(ini, QqConfig(qqRoot) + "\nUserDataSavePath=" + newRoot);
         wx.Enabled = false;
         store.SaveRules([qq, wx]);
-        Assert((await Scan()).Single().ItemCount == 3 && reads == 2, "Ambiguous or disabled config accepted");
+        Assert((await Scan()).Single().ItemCount == 3 && reads == readsBeforeDisable, "Ambiguous or disabled config accepted");
         File.WriteAllText(ini, QqConfig(qqRoot));
         var copy = ChatRule(qq.Id);
         store.SaveRules([qq, copy]);
@@ -1549,8 +1568,12 @@ internal static class Program
         Directory.CreateDirectory(At(@"after\xwechat_files\wxid_late\db_storage"));
         row.IsSelected = true;
         var summary = await cleaner.CleanSelectedRulesAsync([row]);
-        Assert(summary.SucceededCount == 2 && summary.SkippedCount >= 4 && !File.Exists(good) && !File.Exists(safeSibling),
+        Assert(summary.SucceededCount == 2 && summary.SkippedCount == 4 && !File.Exists(good) && !File.Exists(safeSibling),
             $"Verified cleanup: {summary.SucceededCount} / {summary.SkippedCount} {string.Join(",", summary.Failures.Select(f => f.Reason))}");
+        Assert(summary.Failures.Count == 4 && summary.Failures.All(f => !string.IsNullOrWhiteSpace(f.Reason)) &&
+            summary.Failures.Select(f => f.Path).ToHashSet(StringComparer.OrdinalIgnoreCase)
+                .SetEquals(new[] { "new.tmp", "inuse.tmp", "changed.tmp", "replace.tmp" }.Select(Temp)),
+            "New, in-use, modified and replaced temporary files must have matching failure details");
         Assert(kept.All(name => File.Exists(Temp(name))) && new[] { secret, hidden, external, late }.All(File.Exists)
             && File.ReadAllBytes(secret).SequenceEqual(new byte[10]), "Changed or protected content moved");
         var entries = q.GetAllEntries();
@@ -1559,11 +1582,20 @@ internal static class Program
         var updated = (await cleaner.ScanRulesAsync([RuleCategory.ChatAppCache])).Single();
         Assert(updated.ItemCount == 1 && updated.MatchedPaths.Single().StartsWith(At("after")), "Scan reused obsolete snapshot");
         var lateTemp = Sample(At(@"after\xwechat_files\wxid_late\temp\new.tmp"));
+        var ignored = Sample(At(@"after\xwechat_files\wxid_late\temp\keep.pdf"));
+        var unchanged = (await cleaner.ScanRulesAsync([RuleCategory.ChatAppCache])).Single();
+        unchanged.IsSelected = true;
+        var normal = await cleaner.CleanSelectedRulesAsync([unchanged]);
+        Assert(normal.SucceededCount == 2 && normal.SkippedCount == 0 && normal.Failures.Count == 0 &&
+            File.Exists(ignored) && !File.Exists(lateTemp), "Files ignored during scan must not generate warnings");
+        Assert(q.RestoreEntries(q.GetAllEntries().Select(e => e.Id)).SucceededCount == 2, "Failed to restore cleanup samples");
         var orphaned = (await cleaner.ScanRulesAsync([RuleCategory.ChatAppCache])).Single();
         orphaned.IsSelected = true;
         Directory.Move(At(@"after\xwechat_files\wxid_late\db_storage"), At("missing-marker"));
         var skipped = await cleaner.CleanSelectedRulesAsync([orphaned]);
-        Assert(skipped.SkippedCount == 2 && File.Exists(lateTemp) && File.Exists(late) && q.GetAllEntries().Count == 0,
+        Assert(skipped.SkippedCount == 2 && skipped.Failures.Count == 2 &&
+            skipped.Failures.All(f => orphaned.MatchedPaths.Contains(f.Path) && f.Reason.Contains("归属")) &&
+            File.Exists(lateTemp) && File.Exists(late) && q.GetAllEntries().Count == 0,
             "An account without its marker was still cleaned");
 
         var rollback = Sample(At(@"swap\cache.bin"));
