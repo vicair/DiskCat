@@ -5,6 +5,7 @@ using DiskCat.Core.Models;
 using DiskCat.Core.Security;
 using DiskCat.Core.Services;
 using DiskCat.Core.Storage;
+using Microsoft.Win32.SafeHandles;
 
 namespace DiskCat.Tests;
 
@@ -1687,6 +1688,15 @@ internal static class Program
 
     private static async Task TestMoverPolicy(string sandbox)
     {
+        // Non-owning placeholders exercise selection only. No device I/O or admin rights required.
+        using var volumeHandle = new SafeFileHandle(new IntPtr(1), ownsHandle: false);
+        using var diskHandle = new SafeFileHandle(new IntPtr(2), ownsHandle: false);
+        using var invalid = new SafeFileHandle(IntPtr.Zero, ownsHandle: false);
+        Assert(Win32Native.SelectStorageHandle(volumeHandle, invalid, 5) == volumeHandle &&
+            Win32Native.SelectStorageHandle(volumeHandle, diskHandle, 5) == diskHandle &&
+            Win32Native.SelectStorageHandle(volumeHandle, invalid, 2) is null &&
+            Win32Native.SelectStorageHandle(invalid, invalid, 5) is null,
+            "Only a denied physical disk open may fall back to a valid volume handle");
         var store = new AppDataStore(Path.Combine(sandbox, "policy"));
         var probe = new TestVolumes { SyntheticPaths = true };
         var volumes = probe.Volumes;
@@ -1699,6 +1709,15 @@ internal static class Program
         volumes[@"F:\"] = TestVolumes.Fixed(400);
         volumes[@"I:\"] = volumes[@"C:\"] with { FreeBytes = 5000 };
         Assert(await policy.SuggestTargetAsync(null) == @"E:\DiskCat_Moved", "NTFS, free space and drive-letter tie breaker");
+        foreach (var partial in new[] { "C:", "\"C:\\folder\"", @"Z:\unavailable" })
+        {
+            Assert(await policy.SuggestTargetAsync(partial) == @"E:\DiskCat_Moved", "Unresolved source cleared a valid recommendation");
+            Assert(!(await policy.CheckTargetAsync(partial, @"E:\manual")).Allowed,
+                "A partial source must still be rejected before confirmation");
+        }
+        var rootCheck = await policy.CheckTargetAsync(null, @"E:\");
+        Assert(!rootCheck.Allowed && rootCheck.Reason.Contains("盘符根目录") && rootCheck.Reason.Contains(@"E:\DiskCat_Moved"),
+            "A drive root must prompt for a child directory on that drive");
         Assert(await policy.SuggestTargetAsync(@"E:\app") == @"G:\DiskCat_Moved", "Source volume not excluded");
         Assert(await policy.SuggestTargetAsync(@"G:\app") == @"E:\DiskCat_Moved", "Source change not reflected");
         Assert((await policy.CheckTargetAsync(null, @"H:\中文 目录\")).Allowed, "Manual non-NTFS local drive should be valid");
@@ -1763,6 +1782,7 @@ internal static class Program
 
         Directory.CreateDirectory(At("external"));
         Win32Native.CreateJunction(At("link"), At("external"));
+        await Blocked(() => mover.MoveWithJunctionAsync("C:", parent), "源目录");
         await Blocked(() => mover.MoveWithJunctionAsync(src, At(@"link\new\child")), "联接点");
         Assert(!Directory.Exists(At(@"external\new")), "Traversed target ancestor junction");
         await Blocked(() => mover.MoveWithJunctionAsync(src, At(@"source\child")), "嵌套");
@@ -1814,5 +1834,14 @@ internal static class Program
         });
         await Blocked(() => mover.MoveWithJunctionAsync(src, parent, replacedFolder), "目标目录已变化", false);
         Assert(File.ReadAllText(sentinel) == "replacement folder", "Cleanup touched a same-volume replacement");
+
+        var moved = await mover.MoveWithJunctionAsync(src, At("legacy-target"));
+        volumes.Volumes[drive] = original with { Bus = StorageBus.Usb, Hotplug = true };
+        Assert(!(await policy.CheckTargetAsync(null, moved.TargetPath)).Allowed && await policy.SuggestTargetAsync(null) is null,
+            "USB simulation should make the previously managed target ineligible");
+        var restored = await mover.MoveBackAsync(moved.Id);
+        Assert(restored.BackupArchived && !Win32Native.IsReparsePoint(src) && File.ReadAllBytes(data).SequenceEqual(new byte[32])
+            && !Directory.Exists(moved.TargetPath) && store.LoadMovedJunctions().Count == 0,
+            "Restoring a legacy USB target must remain possible even though new moves are blocked");
     }
 }

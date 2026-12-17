@@ -22,6 +22,9 @@ public partial class MainWindow
     private bool _settingSuggestion;
     private bool _manualTarget;
     private bool _scanningMover;
+    private bool _noSuggestedTarget;
+    private int _moverOperationVersion;
+    private const string NoMoverTarget = "未找到可用的本地固定盘，请选择目标目录";
 
     private void MoverPath_TextChanged(object sender, TextChangedEventArgs e)
     {
@@ -55,9 +58,11 @@ public partial class MainWindow
                 _settingSuggestion = true;
                 try { MoverTargetBox.Text = suggestion ?? ""; }
                 finally { _settingSuggestion = false; }
-                status = suggestion is null ? "未找到可用的本地固定盘，请选择目标目录" : "已推荐本地固定盘，搬家前请先关闭相关软件。";
+                _noSuggestedTarget = suggestion is null;
+                status = _noSuggestedTarget ? NoMoverTarget : "已推荐本地固定盘，搬家前请先关闭相关软件。";
             }
-            if (!_scanningMover && !_isMoverBusy) MoverStatusText.Text = status;
+            if (!_isMoverBusy && (!_scanningMover || (!_manualTarget && _noSuggestedTarget)))
+                MoverStatusText.Text = status;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         finally
@@ -90,16 +95,24 @@ public partial class MainWindow
         _scanningMover = true;
         MoverScanCandidatesBtn.IsEnabled = false;
         MoverExecuteBtn.IsEnabled = false;
-        MoverStatusText.Text = "正在扫描 AppData 与用户目录下的大文件夹 (>100MB)...";
+        int version = _moverOperationVersion;
+        void ShowScanStatus(string message)
+        {
+            if (_isMoverBusy || version != _moverOperationVersion) return;
+            MoverStatusText.Text = _noSuggestedTarget && string.IsNullOrWhiteSpace(MoverTargetBox.Text)
+                ? $"{NoMoverTarget}。{message}" : message;
+        }
+
+        ShowScanStatus("正在扫描 AppData 与用户目录下的大文件夹 (>100MB)...");
         try
         {
             var candidates = await _moverService.ScanRelocationCandidatesAsync(100L * 1024 * 1024);
             MoverCandidatesGrid.ItemsSource = candidates.Select(c => new MoverCandidateRow { Node = c }).ToList();
-            MoverStatusText.Text = $"发现 {candidates.Count} 个可搬家候选大目录";
+            ShowScanStatus($"发现 {candidates.Count} 个可搬家候选大目录");
         }
         catch (Exception ex)
         {
-            MoverStatusText.Text = $"扫描失败: {ex.Message}";
+            ShowScanStatus($"扫描失败：{ex.Message}");
         }
         finally
         {
@@ -136,6 +149,7 @@ public partial class MainWindow
         }
 
         _isMoverBusy = true;
+        _moverOperationVersion++;
         IDisposable? txScope = null;
         try
         {
@@ -167,9 +181,10 @@ public partial class MainWindow
             MoverProgressBar.Visibility = Visibility.Visible;
             MoverProgressBar.Value = 5;
 
+            bool acceptProgress = true;
             var progress = new Progress<MoverProgressInfo>(p =>
             {
-                if (!_isMoverBusy) return;
+                if (!acceptProgress || !_isMoverBusy) return;
                 MoverProgressBar.Value = p.Percent;
                 MoverStatusText.Text = $"{p.StepTitle} · {p.Detail}";
             });
@@ -177,9 +192,12 @@ public partial class MainWindow
             MovedJunctionEntry entry;
             using (txScope)
             {
-                entry = await _moverService.MoveWithJunctionAsync(src, dstParent, check.VolumeId, progress);
+                try { entry = await _moverService.MoveWithJunctionAsync(src, dstParent, check.VolumeId, progress); }
+                finally { acceptProgress = false; }
             }
 
+            MoverProgressBar.Value = 100;
+            MoverStatusText.Text = string.IsNullOrEmpty(entry.BackupArchiveWarning) ? "无损搬家完成" : "搬家完成，旧备份需手动处理";
             RefreshManagedJunctions();
             RefreshQuarantineView();
             await RefreshDashboardAsync();
@@ -248,15 +266,17 @@ public partial class MainWindow
         if (!TryBeginExclusiveTransaction("无损搬家搬回原位", out var txScope)) return;
 
         _isMoverBusy = true;
+        _moverOperationVersion++;
         try
         {
             SetMoverActionControlsEnabled(false);
             MoverProgressBar.Visibility = Visibility.Visible;
             MoverProgressBar.Value = 5;
 
+            bool acceptProgress = true;
             var progress = new Progress<MoverProgressInfo>(p =>
             {
-                if (!_isMoverBusy) return;
+                if (!acceptProgress || !_isMoverBusy) return;
                 MoverProgressBar.Value = p.Percent;
                 MoverStatusText.Text = $"{p.StepTitle} · {p.Detail}";
             });
@@ -264,9 +284,12 @@ public partial class MainWindow
             MoveBackResult result;
             using (txScope)
             {
-                result = await _moverService.MoveBackAsync(row.Entry.Id, progress);
+                try { result = await _moverService.MoveBackAsync(row.Entry.Id, progress); }
+                finally { acceptProgress = false; }
             }
 
+            MoverProgressBar.Value = 100;
+            MoverStatusText.Text = result.BackupArchived ? "已完整搬回原位" : "搬回完成，旧目录需手动处理";
             RefreshManagedJunctions();
             RefreshQuarantineView();
             await RefreshDashboardAsync();
@@ -284,7 +307,8 @@ public partial class MainWindow
         }
         catch (Exception ex)
         {
-            MessageBox.Show($"搬回失败（原联接已保留未受影响）：\n{ex.Message}", "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
+            MoverStatusText.Text = $"搬回未完成：{ex.Message}";
+            MessageBox.Show(MoverStatusText.Text, "无损搬回提示", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
         finally
         {

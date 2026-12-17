@@ -29,11 +29,11 @@ public sealed class MoverTargetPolicy
         {
             if (_probe.VolumeId(_systemRoot) is not { } systemId || systemId == Guid.Empty) return null;
             Guid? sourceId = null;
-            if (!string.IsNullOrWhiteSpace(source))
+            // Source edits can be incomplete. Only exclude a resolved volume while suggesting.
+            if (PathGuard.TryLocalPath(source, out var src))
             {
-                if (!PathGuard.TryLocalPath(source, out var src)) return null;
-                sourceId = _probe.VolumeId(src[..3]);
-                if (sourceId is null || sourceId == Guid.Empty) return null;
+                try { sourceId = _probe.VolumeId(src[..3]); }
+                catch (Exception ex) when (ex is not OperationCanceledException) { sourceId = null; }
             }
 
             var candidates = new List<(string Path, bool Ntfs, long Free)>();
@@ -62,6 +62,8 @@ public sealed class MoverTargetPolicy
             return new(false, "", Guid.Empty, false, "请输入本地盘符开头的完整目标目录，不支持网络路径、变量或路径穿越。");
 
         MoverTargetCheck Deny(string reason) => new(false, target, Guid.Empty, false, reason);
+        if (PathGuard.IsDriveRoot(target))
+            return Deny($@"请不要直接使用盘符根目录作为目标父目录，请选择或输入具体子目录（如 {target}DiskCat_Moved）。");
         try
         {
             var disk = _probe.Probe(target[..3]);

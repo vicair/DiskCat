@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 namespace DiskCat.Core.Security;
 
@@ -59,6 +60,14 @@ public static partial class Win32Native
             && id != Guid.Empty ? id : null;
     }
 
+    // Called only after verifying a single physical extent. Never retry a failed or truncated property query.
+    internal static SafeFileHandle? SelectStorageHandle(SafeFileHandle volume, SafeFileHandle disk, int diskOpenError)
+    {
+        const int accessDenied = 5;
+        if (!disk.IsInvalid) return disk;
+        return diskOpenError == accessDenied && !volume.IsInvalid ? volume : null;
+    }
+
     internal static bool TryReadDiskProperties(Guid volumeId, out StorageBus bus, out bool removable, out bool hotplug)
     {
         bus = StorageBus.Unknown;
@@ -76,14 +85,16 @@ public static partial class Win32Native
 
         var diskNumber = BitConverter.ToUInt32(extents, 8);
         using var disk = CreateFileW($@"\\.\PhysicalDrive{diskNumber}", 0, FILE_SHARE_ALL, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
+        var device = SelectStorageHandle(volume, disk, Marshal.GetLastWin32Error());
+        if (device is null) return false;
         byte[] query = new byte[12]; // StorageDeviceProperty, PropertyStandardQuery
         byte[] descriptor = new byte[4096];
         byte[] plug = [8, 0, 0, 0, 0, 0, 0, 0];
-        if (disk.IsInvalid || !DeviceIoControl(disk, storageQueryProperty, query, query.Length,
+        if (!DeviceIoControl(device, storageQueryProperty, query, query.Length,
                 descriptor, descriptor.Length, out count, IntPtr.Zero) ||
             count < 36 || BitConverter.ToUInt32(descriptor) < 36 || BitConverter.ToUInt32(descriptor, 4) < 36 ||
             BitConverter.ToUInt32(descriptor, 4) > count ||
-            !DeviceIoControl(disk, storageGetHotplugInfo, null, 0, plug, plug.Length, out count, IntPtr.Zero) ||
+            !DeviceIoControl(device, storageGetHotplugInfo, null, 0, plug, plug.Length, out count, IntPtr.Zero) ||
             count != plug.Length || BitConverter.ToUInt32(plug) != plug.Length)
             return false;
 
