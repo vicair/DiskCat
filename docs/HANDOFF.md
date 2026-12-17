@@ -8,8 +8,8 @@
 ## 1. 基本信息
 
 - **最后更新**：`2026-12-17`
-- **当前阶段**：`v1.1.0 已完成全流程开发、两轮独立 QA 验收与签收，feat/chat-paths-mover-guard 已按 --no-ff 合入 main（0b11580），升版 1.1.0（1bb7dd0）、main CI（Run #49995983523，1m21s）全绿，并已正式发布 GitHub Release v1.1.0`
-- **当前版本 / 分支**：`v1.1.0 / main（发布基线 1bb7dd0）`
+- **当前阶段**：`v1.1.0` 已发布，ZIP 打包脚本已完成本地验证，待开发者确认提交。
+- **当前版本 / 分支**：`v1.1.0 / chore/build-release-zip`（基于 `main` 的 `c31b402`，正式发布基线仍为 `1bb7dd0`）
 - **目标平台与运行环境**：`Windows 10 (1809+) / Windows 11 x64（C# / .NET 11.0 WPF，零外部 NuGet 依赖；本机 SDK 11.0.100）`
 
 ---
@@ -24,7 +24,7 @@
 | `src/DiskCat.Core/` | 核心引擎：Win32 P/Invoke（NTFS Junction / 空间 / UAC / 唤起已有窗口 / 卷 GUID 与存储属性探测）、`PathGuard` 安全护栏（含微信 4 `db_storage` 与 8.3 短名绕过拦截）、`MoverVolumeProbe` / `MoverTargetPolicy` 本地固定盘校验、`ChatCachePathResolver` 聊天迁移路径运行期派生、`AppDataStore` 原子持久化、默认清理规则库与 7 大核心服务 | 已完成 |
 | `src/DiskCat.App/` | WPF 仪表盘桌面端（生成 `DiskCat.exe`）：9 功能视图（含【安全兜底 → 命中路径明细】）、双主题与 Win11 原生深色标题栏、主题持久化、搬家目标盘动态推荐/校验与写事务互斥、单实例互斥锁与已开窗口唤回、`crash.log` 兜底、矢量环形图/趋势图/0 延迟画布 Treemap 与零分配表格悬浮提示 `DataGridHoverTipController` | 已完成（`v1.1.0` 已发布） |
 | `src/DiskCat.Tests/` | 独立控制台端到端自动化验证程序，覆盖 19 项真实 NTFS 沙盒场景（保留 #1–15，新增 #16–19 聊天迁移配置与防护、搬家目标盘策略与换卷保护） | 已完成（19/19 通过） |
-| `src/build-release.ps1` | 一键发布轻量依赖版（`src/publish/`）与跨机零依赖单文件绿色版（`src/publish-standalone/DiskCat.exe`），可选 `-RunTests` | 已完成 |
+| `src/build-release.ps1` | 轻量依赖版输出到 `src/publish/`，`Standalone` / `All` 在 `src/publish-standalone/` 保留 `DiskCat.exe`，生成仅含该文件的 `DiskCat-v<版本>-win-x64.zip` 并分别输出体积与 SHA-256 | 已完成 |
 | `.github/workflows/ci.yml` | GitHub Actions `windows-latest` 自动构建（`-warnaserror`）与 19 项 E2E 测试 | 已验证全绿（Run `#49995983523`） |
 
 ### 运行时持久化目录（位于 `%LOCALAPPDATA%\DiskCat\`，不入 Git）
@@ -35,6 +35,7 @@
 
 ## 3. 最近一次验证与发布记录
 
+- **本地打包验证**（`chore/build-release-zip`）：Release 构建 0 警告、0 错误，`All -RunTests` 通过 19/19，另实跑 `Standalone`。两次 ZIP 均仅含根目录 EXE，解压后哈希与原件一致，隔离首次启动正常，`WM_CLOSE` 退出码 0，无 `crash.log`，临时目录已清理。当前工作区 13 个 C# 文件为 CRLF，格式检查未通过，Git 原文 LF 副本复核通过。
 - **编译检查**：`2026-12-17 main CI 全绿（Run #49995983523，1bb7dd0，耗时 1m21s）— dotnet build src/DiskCat.slnx -c Release -warnaserror（0 Error / 0 Warning）`
 - **自动化测试**：`2026-12-17 main CI（Run #49995983523，1bb7dd0）与本地普通 Windows 权限真实 NTFS 沙盒均实测通过 — DiskCat.Tests 19 / 19 PASSED（覆盖 #16 聊天迁移配置、#17 聊天库/8.3 短名/微信 4 临时文件隔离还原、#18 搬家推荐与手选矩阵、#19 搬家预检/掉盘/换卷保护，沙盒与 TEMP 零残留）`
 - **独立验收与最新 CI 状态**：`v1.1.0（分支 1 feat/cleaner-quarantine-ux 合入 ce269a4 + 分支 2 feat/chat-paths-mover-guard 合入 0b11580，升版 1bb7dd0）已完成两轮独立 QA 验收并签收，main CI（Run #49995983523，1m21s）全绿`
@@ -57,7 +58,7 @@
 - 无（`v1.1.0` 已全部闭环并发布）。
 
 ### 后续收尾与迭代候选
-- [ ] **发版脚本 `.zip` 自动化打包改造（席位 2）**：由席位 2 更新 `src/build-release.ps1`，在 `Standalone` / `All` 模式下自动打包 `DiskCat-v<版本>-win-x64.zip`（内含 `DiskCat.exe`）并输出 `.zip` 与 `.exe` 双 `SHA-256`（对齐 [prompts/github-ops.md](../prompts/github-ops.md) 场景 D 规范）。
+- [x] **ZIP 自动打包与双 SHA-256**（席位 2）：从应用工程读取版本，缺失或空白时回退到 `0.0.0`。正式发版时按 [场景 D](../prompts/github-ops.md) 在干净的 `main` 上重建并核对当次产物哈希。
 - [ ] 由开发者人工核对并决定是否关闭 [Issue #1](https://github.com/vicair/DiskCat/issues/1)（v1.1 规划 5 项需求已全部落地发版），并按需清理已合入 `main` 的本地特性分支（`feat/cleaner-quarantine-ux`、`feat/chat-paths-mover-guard`）。
 - [ ] 规则库持续扩充（国产常用软件、游戏启动器着色器、更多 AI 工具缓存）。
 - [ ] 为常见 Windows / AppData 陌生大目录补充内置中文用途与安全建议说明库。
