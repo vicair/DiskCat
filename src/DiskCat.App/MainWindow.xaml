@@ -581,8 +581,8 @@
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
                             <TextBlock Text="C 盘源目录：" VerticalAlignment="Center" />
-                            <TextBox x:Name="MoverSourceBox" Grid.Column="1" Margin="0,0,8,0" Tag="选择或输入要搬迁的 C 盘源目录" />
-                            <Button Grid.Column="2" Content="选择源目录..." MinWidth="112" Style="{StaticResource SecondaryButtonStyle}" Click="MoverBrowseSource_Click" />
+                            <TextBox x:Name="MoverSourceBox" TextChanged="MoverPath_TextChanged" Grid.Column="1" Margin="0,0,8,0" Tag="选择或输入要搬迁的 C 盘源目录" />
+                            <Button x:Name="MoverBrowseSourceBtn" Grid.Column="2" Content="选择源目录..." MinWidth="112" Style="{StaticResource SecondaryButtonStyle}" Click="MoverBrowseSource_Click" />
                         </Grid>
                         <Grid Margin="0,0,0,10">
                             <Grid.ColumnDefinitions>
@@ -591,8 +591,8 @@
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
                             <TextBlock Text="迁往目标父目录：" VerticalAlignment="Center" />
-                            <TextBox x:Name="MoverTargetBox" Grid.Column="1" Margin="0,0,8,0" Tag="选择或输入目标盘父目录（如 D:\DiskCat_Moved）" />
-                            <Button Grid.Column="2" Content="选择目标目录..." MinWidth="112" Style="{StaticResource SecondaryButtonStyle}" Click="MoverBrowseTarget_Click" />
+                            <TextBox x:Name="MoverTargetBox" TextChanged="MoverPath_TextChanged" Grid.Column="1" Margin="0,0,8,0" Tag="选择或输入本地固定盘上的父目录" />
+                            <Button x:Name="MoverBrowseTargetBtn" Grid.Column="2" Content="选择目标目录..." MinWidth="112" Style="{StaticResource SecondaryButtonStyle}" Click="MoverBrowseTarget_Click" />
                         </Grid>
                         <Grid>
                             <Grid.ColumnDefinitions>
@@ -603,7 +603,7 @@
                                 <Button x:Name="MoverExecuteBtn" Content="🚀 开始 5 步无损搬家" Style="{StaticResource PrimaryButtonStyle}" Margin="0,0,10,0" Click="MoverExecute_Click" />
                                 <Button x:Name="MoverScanCandidatesBtn" Content="🔍 扫描 AppData/用户大目录 (&gt;100MB)" Style="{StaticResource SecondaryButtonStyle}" Click="MoverScanCandidates_Click" />
                             </StackPanel>
-                            <TextBlock Grid.Column="1" x:Name="MoverStatusText" Text="搬家前请先关闭正在使用该目录的软件" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" HorizontalAlignment="Right" Margin="14,0,0,0" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
+                            <TextBlock Grid.Column="1" x:Name="MoverStatusText" Text="搬家前请先关闭正在使用该目录的软件" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" HorizontalAlignment="Right" Margin="14,0,0,0" TextWrapping="Wrap" MaxHeight="48" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
                         </Grid>
                         <ProgressBar x:Name="MoverProgressBar" Margin="0,10,0,0" Minimum="0" Maximum="100" Visibility="Collapsed" />
                     </StackPanel>

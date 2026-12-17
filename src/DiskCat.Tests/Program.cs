@@ -30,7 +30,7 @@ internal static class Program
             var quarantine = new QuarantineService(store);
             var scanner = new SpaceScannerService(store);
             var ruleCleaner = new RuleCleanerService(store, quarantine);
-            var mover = new JunctionMoverService(store, quarantine);
+            var mover = new JunctionMoverService(store, quarantine, new TestVolumes().ForSandbox(store));
             var snapshots = new SnapshotDiffService(store, scanner);
             var deduper = new DuplicateFinderService(store);
 
@@ -51,6 +51,8 @@ internal static class Program
             await RunTestAsync("15. [v1.1 UX] 规则单路径条目计数（排除/保护/软链）与资源管理器路径解析测试", () => TestRulePathCountsAndExplorerResolve(sandboxRoot));
             await RunTestAsync("16. QQ / 微信迁移配置、模板、计数与重扫", () => TestChatResolution(sandboxRoot));
             await RunTestAsync("17. 聊天库、临时文件身份与隔离还原", () => TestChatProtection(sandboxRoot));
+            await RunTestAsync("18. 搬家推荐与手选目标盘矩阵", () => TestMoverPolicy(sandboxRoot));
+            await RunTestAsync("19. 搬家预检、掉盘和换卷保护", () => TestMoverVolumeChanges(sandboxRoot));
         }
         finally
         {
@@ -1519,7 +1521,7 @@ internal static class Program
         }
         Assert(q.GetAllEntries().Count == 0 && (await new DuplicateFinderService(store).FindDuplicatesAsync(db, 1)).Count == 0,
             "Protected data leaked into manifest or duplicates");
-        var mover = new JunctionMoverService(store, q);
+        var mover = new JunctionMoverService(store, q, new TestVolumes().ForSandbox(store));
         try { await mover.MoveWithJunctionAsync(db, At("target")); throw new Exception("Moved protected directory"); }
         catch (InvalidOperationException) { }
         Assert(!Directory.Exists(At("target")) && store.LoadMovedJunctions().Count == 0, "Mover wrote before rejection");
@@ -1550,5 +1552,146 @@ internal static class Program
             File.Exists(good) && File.Exists(safeSibling) && q.GetAllEntries().Count == 0, "Verified restore failed");
         var updated = (await cleaner.ScanRulesAsync([RuleCategory.ChatAppCache])).Single();
         Assert(updated.ItemCount == 1 && updated.MatchedPaths.Single().StartsWith(At("after")), "Scan reused obsolete snapshot");
+    }
+
+    private sealed class TestVolumes : IMoverVolumeProbe
+    {
+        internal Dictionary<string, MoverVolume> Volumes { get; } = new(StringComparer.OrdinalIgnoreCase);
+        internal bool SyntheticPaths { get; init; }
+        public IEnumerable<string> Roots() => Volumes.Keys;
+        public Guid? VolumeId(string root) => Volumes.GetValueOrDefault(root)?.Id;
+        public MoverVolume Probe(string root) => Volumes.TryGetValue(root, out var info)
+            ? info : throw new IOException("Probe failed");
+        public bool IsSafeDirectory(string path, bool allowMissing) =>
+            SyntheticPaths || PathGuard.HasSafeChain(path, allowMissing);
+
+        internal static MoverVolume Fixed(long free = 1L << 30, string format = "NTFS") =>
+            new(DriveType.Fixed, true, Guid.NewGuid(), format, free, StorageBus.Nvme, false, false);
+
+        internal MoverTargetPolicy ForSandbox(AppDataStore store)
+        {
+            var drive = Path.GetPathRoot(store.BaseDirectory)!;
+            Volumes[drive] = Fixed();
+            return new MoverTargetPolicy(store, this, drive);
+        }
+    }
+
+    private static async Task TestMoverPolicy(string sandbox)
+    {
+        var store = new AppDataStore(Path.Combine(sandbox, "policy"));
+        var probe = new TestVolumes { SyntheticPaths = true };
+        var volumes = probe.Volumes;
+        var policy = new MoverTargetPolicy(store, probe, @"C:\");
+        volumes[@"C:\"] = TestVolumes.Fixed();
+        Assert(await policy.SuggestTargetAsync(null) is null, "Only system volume must leave target empty");
+        volumes[@"H:\"] = TestVolumes.Fixed(900, "exFAT");
+        volumes[@"G:\"] = TestVolumes.Fixed(500);
+        volumes[@"E:\"] = TestVolumes.Fixed(500);
+        volumes[@"F:\"] = TestVolumes.Fixed(400);
+        volumes[@"I:\"] = volumes[@"C:\"] with { FreeBytes = 5000 };
+        Assert(await policy.SuggestTargetAsync(null) == @"E:\DiskCat_Moved", "NTFS, free space and drive-letter tie breaker");
+        Assert(await policy.SuggestTargetAsync(@"E:\app") == @"G:\DiskCat_Moved", "Source volume not excluded");
+        Assert(await policy.SuggestTargetAsync(@"G:\app") == @"E:\DiskCat_Moved", "Source change not reflected");
+        Assert((await policy.CheckTargetAsync(null, @"H:\中文 目录\")).Allowed, "Manual non-NTFS local drive should be valid");
+        volumes.Remove(@"F:\");
+        volumes.Remove(@"G:\");
+        volumes.Remove(@"E:\");
+        Assert(await policy.SuggestTargetAsync(null) == @"H:\DiskCat_Moved", "Non-NTFS fallback should remain available");
+        volumes.Remove(@"H:\");
+        var good = TestVolumes.Fixed();
+        foreach (var bad in new[]
+        {
+            good with { Ready = false }, good with { Type = DriveType.Network }, good with { Type = DriveType.Removable },
+            good with { Bus = StorageBus.Usb }, good with { Hotplug = true }, good with { Removable = true },
+            good with { Bus = StorageBus.Unknown }, good with { Id = null }, good with { Hotplug = null },
+            good with { FreeBytes = null }, good with { Removable = null }
+        })
+        {
+            volumes[@"E:\"] = bad;
+            var check = await policy.CheckTargetAsync(null, @"E:\manual");
+            Assert(!check.Allowed && check.Reason.Length > 0 && await policy.SuggestTargetAsync(null) is null,
+                "Rejected volume accepted manually or automatically: " + bad);
+        }
+        Assert((await policy.CheckTargetAsync(null, @"D:\absent")).Reason.Contains("无法确认是本地固定盘"),
+            "Probe failure needs a specific reason");
+        foreach (var path in new[] { @"\\host\share", @"\\?\C:\data", "C:", @"C:\..\data", @"C:\*", @"C:\db_storage",
+                     @"C:\Windows\System32", @"C:\.DiskCat_Quarantine", @"C:\%TEMP%", "C:\\bad\0dir", @"C:\Recovery\x" })
+            Assert(!(await policy.CheckTargetAsync(null, path)).Allowed, "Rejected input allowed: " + path);
+    }
+
+    private sealed class MoverProgress(Action<MoverProgressInfo> onReport) : IProgress<MoverProgressInfo>
+    {
+        public void Report(MoverProgressInfo value) => onReport(value);
+    }
+
+    private static async Task TestMoverVolumeChanges(string sandbox)
+    {
+        string At(string sub) => Path.Combine(sandbox, "guard19", sub);
+        var store = new AppDataStore(At("internal"));
+        var volumes = new TestVolumes();
+        var policy = volumes.ForSandbox(store);
+        var mover = new JunctionMoverService(store, new QuarantineService(store), policy);
+        var drive = Path.GetPathRoot(sandbox)!;
+        var original = volumes.Volumes[drive];
+        var src = At("source");
+        var data = Sample(At(@"source\keep"), 32);
+        var parent = At(@"new\parent");
+        var checkedTarget = await policy.CheckTargetAsync(src, parent);
+        Assert(checkedTarget.Allowed && checkedTarget.SameVolume && checkedTarget.VolumeId == original.Id &&
+            checkedTarget.NormalizedPath == parent && !Directory.Exists(At("new")), "Read-only same-volume preflight");
+
+        async Task Blocked(Func<Task> move, string message, bool preflight = true)
+        {
+            string? failure = null;
+            try { await move(); }
+            catch (Exception ex) when (ex is IOException or InvalidOperationException) { failure = ex.Message; }
+            Assert(failure?.Contains(message, StringComparison.Ordinal) == true, $"Expected {message}, got {failure}");
+            Assert(!Win32Native.IsReparsePoint(src) && File.ReadAllBytes(data).SequenceEqual(new byte[32]) &&
+                !File.Exists(store.JunctionsManifestPath) && !File.Exists(store.QuarantineManifestPath) &&
+                !Directory.EnumerateDirectories(At(""), "*.diskcat_moving_bak_*").Any(), "Unexpected source or manifest changes");
+            if (preflight) Assert(!Directory.Exists(At("new")), "Preflight wrote target directories");
+        }
+
+        Directory.CreateDirectory(At("external"));
+        Win32Native.CreateJunction(At("link"), At("external"));
+        await Blocked(() => mover.MoveWithJunctionAsync(src, At(@"link\new\child")), "联接点");
+        Assert(!Directory.Exists(At(@"external\new")), "Traversed target ancestor junction");
+        await Blocked(() => mover.MoveWithJunctionAsync(src, At(@"source\child")), "嵌套");
+        await Blocked(() => mover.MoveWithJunctionAsync(src, At("")), "嵌套");
+        await Blocked(() => mover.MoveWithJunctionAsync(src, At(@"internal\child")), "保护");
+        await Blocked(() => mover.MoveWithJunctionAsync(src, At(@"source\..\new")), "完整目标目录");
+        volumes.Volumes[drive] = original with { FreeBytes = null };
+        await Blocked(() => mover.MoveWithJunctionAsync(src, parent), "可用空间");
+        volumes.Volumes[drive] = original with { FreeBytes = 64L * 1024 * 1024 };
+        await Blocked(() => mover.MoveWithJunctionAsync(src, parent), "空间不足");
+        volumes.Volumes[drive] = original with { Bus = StorageBus.Usb };
+        await Blocked(() => mover.MoveWithJunctionAsync(src, parent), "外接");
+        volumes.Volumes[drive] = original with { Ready = false };
+        await Blocked(() => mover.MoveWithJunctionAsync(src, parent, checkedTarget.VolumeId), "未就绪");
+        volumes.Volumes[drive] = TestVolumes.Fixed();
+        await Blocked(() => mover.MoveWithJunctionAsync(src, parent, checkedTarget.VolumeId), "卷标识");
+        volumes.Volumes[drive] = original;
+        var sentinel = Path.Combine(parent, "source", "replacement");
+        var swappedBeforeWrite = new MoverProgress(p =>
+        {
+            if (p.StepIndex != 2) return;
+            volumes.Volumes[drive] = TestVolumes.Fixed();
+            File.WriteAllText(sentinel, "before");
+        });
+        await Blocked(() => mover.MoveWithJunctionAsync(src, parent, checkedTarget.VolumeId, swappedBeforeWrite), "已停止复制", false);
+        Assert(File.ReadAllText(sentinel) == "before" && !File.Exists(Path.Combine(parent, "source", "keep")),
+            "Copy proceeded after volume changed");
+        volumes.Volumes[drive] = original;
+        parent = At(@"next\parent");
+        sentinel = Path.Combine(parent, "source", "replacement");
+        var progress = new MoverProgress(p =>
+        {
+            if (p.StepIndex != 3) return;
+            Assert(File.Exists(Path.Combine(parent, "source", "keep")), "Expected a complete copy before change");
+            volumes.Volumes[drive] = TestVolumes.Fixed();
+            File.WriteAllText(sentinel, "untouched");
+        });
+        await Blocked(() => mover.MoveWithJunctionAsync(src, parent, checkedTarget.VolumeId, progress), "卷标识", false);
+        Assert(File.ReadAllText(sentinel) == "untouched", "Cleanup touched replacement volume");
     }
 }

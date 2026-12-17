@@ -169,6 +169,7 @@ public partial class MainWindow : Window
         _dupCts?.Cancel();
         _snapshotCts?.Cancel();
         _smartCts?.Cancel();
+        _moverPathCts?.Cancel();
     }
 
     private void WireTreemapEvents()
@@ -217,15 +218,7 @@ public partial class MainWindow : Window
 
         DupRootBox.Text = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
 
-        // Suggest largest non-system drive for Junction Mover target
-        var bestTargetDrive = drives
-            .Where(d => !d.IsSystemDrive)
-            .OrderByDescending(d => d.FreeBytes)
-            .FirstOrDefault();
-
-        MoverTargetBox.Text = bestTargetDrive is not null
-            ? Path.Combine(bestTargetDrive.Name, "DiskCat_Moved")
-            : @"D:\DiskCat_Moved";
+        _ = RefreshMoverPathAsync();
     }
 
     private void SwitchPage(int index)
@@ -685,6 +678,7 @@ public partial class MainWindow : Window
 
     private void SendFolderToMover(string folderPath)
     {
+        if (_isMoverBusy) return;
         MoverSourceBox.Text = folderPath;
         SwitchPage(4);
     }

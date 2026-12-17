@@ -12,8 +12,14 @@ public sealed class JunctionMoverService
     private readonly AppDataStore _store;
     private readonly QuarantineService _quarantine;
 
+    public MoverTargetPolicy TargetPolicy { get; }
+
     public JunctionMoverService(AppDataStore store, QuarantineService quarantine)
+        : this(store, quarantine, new MoverTargetPolicy(store)) { }
+
+    internal JunctionMoverService(AppDataStore store, QuarantineService quarantine, MoverTargetPolicy policy)
     {
+        TargetPolicy = policy;
         _store = store;
         _quarantine = quarantine;
     }
@@ -102,84 +108,94 @@ public sealed class JunctionMoverService
         IProgress<MoverProgressInfo>? progress = null,
         CancellationToken ct = default)
     {
-        return Task.Run(() => MoveInternal(sourceDirectory, targetParentDirectory, progress, ct), ct);
+        return Task.Run(() => MoveInternal(sourceDirectory, targetParentDirectory, null, progress, ct), ct);
     }
+
+    public Task<MovedJunctionEntry> MoveWithJunctionAsync(
+        string sourceDirectory, string targetParentDirectory, Guid confirmedVolume,
+        IProgress<MoverProgressInfo>? progress = null, CancellationToken ct = default)
+        => Task.Run(() => MoveInternal(sourceDirectory, targetParentDirectory, confirmedVolume, progress, ct), ct);
 
     private MovedJunctionEntry MoveInternal(
         string sourceDirectory,
         string targetParentDirectory,
+        Guid? confirmedVolume,
         IProgress<MoverProgressInfo>? progress,
         CancellationToken ct)
     {
-        var normSource = PathGuard.Normalize(sourceDirectory);
-        var normTargetParent = PathGuard.Normalize(targetParentDirectory);
-
-        // === Step 1: Preflight ===
-        progress?.Report(new MoverProgressInfo { StepIndex = 1, StepTitle = "步骤 1/5：安全与空间预检", Detail = normSource, Percent = 5 });
-
-        if (!Directory.Exists(normSource))
-            throw new DirectoryNotFoundException($"源目录不存在: {normSource}");
-
-        if (!PathGuard.IsSafeToRelocate(normSource, normTargetParent, _store.BaseDirectory, out var guardReason))
-            throw new InvalidOperationException($"安全护栏拦截: {guardReason}");
-
-        var nestedSourceLink = PathGuard.FindUnsafeEntry(normSource, _store.BaseDirectory, ct);
-        if (nestedSourceLink is not null)
+        // === Step 1: read-only preflight ===
+        progress?.Report(new MoverProgressInfo { StepIndex = 1, StepTitle = "步骤 1/5：安全与空间预检", Detail = sourceDirectory, Percent = 5 });
+        var check = TargetPolicy.RequireTarget(sourceDirectory, targetParentDirectory, confirmedVolume);
+        if (!PathGuard.TryLocalPath(sourceDirectory, out var normSource))
+            throw new InvalidOperationException("源目录必须是本地绝对路径。");
+        var normTargetParent = check.NormalizedPath;
+        var unsafeSource = PathGuard.FindUnsafeEntry(normSource, _store.BaseDirectory, ct);
+        if (unsafeSource is not null)
         {
             throw new InvalidOperationException(
-                $"安全护栏拦截：源目录包含受保护数据、无法读取的路径或嵌套 NTFS Junction（{nestedSourceLink}）。为防止搬迁过程中静默丢失链接结构，已中止无损搬家。");
+                $"安全护栏拦截：源目录包含受保护数据、无法读取的路径或嵌套 NTFS Junction（{unsafeSource}）。为防止搬迁过程中静默丢失链接结构，已中止无损搬家。");
         }
 
         var leafName = Path.GetFileName(normSource);
         var finalTarget = Path.Combine(normTargetParent, leafName);
-        if (Directory.Exists(finalTarget))
-        {
-            finalTarget = Path.Combine(normTargetParent, $"{leafName}_{DateTime.Now:yyyyMMdd_HHmmss}");
-        }
+        if (Path.Exists(finalTarget))
+            finalTarget = Path.Combine(normTargetParent, $"{leafName}_{Guid.NewGuid():N}");
 
         var (expectedBytes, expectedFiles) = MeasureDir(normSource, ct);
-        Directory.CreateDirectory(normTargetParent);
+        var required = checked(expectedBytes + Math.Max(expectedBytes / 20, 64L * 1024 * 1024));
+        var backupPath = $"{normSource}.diskcat_moving_bak_{DateTime.Now:HHmmss}";
+        (uint Volume, ulong Index)? created = null;
 
-        if (Win32Native.TryGetFreeDiskSpace(normTargetParent, out var targetFree, out _))
+        bool OwnsCopy() => created.HasValue && TargetPolicy.IsSameVolume(finalTarget, check.VolumeId)
+            && PathGuard.HasSafeChain(finalTarget) && Win32Native.DirectoryIdentity(finalTarget) == created;
+
+        void DiscardCopy()
         {
-            var required = expectedBytes + Math.Max(expectedBytes / 20, 64L * 1024 * 1024);
-            if (targetFree < required)
-                throw new IOException($"目标磁盘空间不足（需要约 {required / (1024.0 * 1024.0):F1} MB，可用 {targetFree / (1024.0 * 1024.0):F1} MB）");
+            if (OwnsCopy() && PathGuard.FindUnsafeEntry(finalTarget, _store.BaseDirectory, default) is null && OwnsCopy())
+                TryCleanupPartialTarget(finalTarget);
         }
 
-        // === Step 2: Copy & Verify ===
-        progress?.Report(new MoverProgressInfo { StepIndex = 2, StepTitle = "步骤 2/5：完整复制并校验数据", Detail = $"目标: {finalTarget}", Percent = 15 });
+        // Source enumeration can take minutes. Recheck immediately before the first write.
+        var latest = TargetPolicy.RequireTarget(normSource, normTargetParent, check.VolumeId);
+        if (latest.FreeBytes < required)
+            throw new IOException($"目标磁盘空间不足（需要约 {required / (1024.0 * 1024.0):F1} MB，可用 {latest.FreeBytes / (1024.0 * 1024.0):F1} MB）");
+        if (!PathGuard.HasSafeChain(finalTarget, allowMissing: true) || Path.Exists(finalTarget))
+            throw new IOException("目标子目录已存在、不可读取或包含联接点。");
+        ct.ThrowIfCancellationRequested();
+        Directory.CreateDirectory(normTargetParent);
+        if (!PathGuard.HasSafeChain(normTargetParent) || !TargetPolicy.IsSameVolume(normTargetParent, check.VolumeId))
+            throw new IOException("目标目录或目标盘已变化，已中止搬家。");
+        Win32Native.CreateNewDirectory(finalTarget);
+        created = Win32Native.DirectoryIdentity(finalTarget);
 
+        // === Step 2: Copy & Verify ===
         long copiedBytes = 0;
         int copiedFiles = 0;
         try
         {
-            CopyDirectoryWithProgress(normSource, finalTarget, expectedBytes, ref copiedBytes, ref copiedFiles, progress, ct);
+            if (!OwnsCopy()) throw new IOException("无法确认新建目标目录的身份。");
+            progress?.Report(new MoverProgressInfo { StepIndex = 2, StepTitle = "步骤 2/5：完整复制并校验数据", Detail = $"目标: {finalTarget}", Percent = 15 });
+            CopyDirectoryWithProgress(normSource, finalTarget, expectedBytes, ref copiedBytes, ref copiedFiles, progress, ct, OwnsCopy);
+            if (copiedFiles != expectedFiles || copiedBytes != expectedBytes)
+                throw new IOException($"复制校验不一致（预期 {expectedFiles} 文件 / {expectedBytes} 字节，实际 {copiedFiles} / {copiedBytes}）。");
+
+            // === Step 3: Atomic Rename Source to .moving_bak ===
+            progress?.Report(new MoverProgressInfo { StepIndex = 3, StepTitle = "步骤 3/5：安全重命名原目录（检测占用）", Detail = backupPath, Percent = 80 });
+            if (PathGuard.FindUnsafeEntry(normSource, _store.BaseDirectory, ct) is not null)
+                throw new IOException("复制期间源目录内出现受保护数据、链接或无法读取的路径。");
+            TargetPolicy.RequireTarget(normSource, normTargetParent, check.VolumeId);
+            if (!OwnsCopy()) throw new IOException("目标盘或目标目录已变化，已保留源目录。");
+            ct.ThrowIfCancellationRequested();
+            try { Directory.Move(normSource, backupPath); }
+            catch (IOException ex)
+            {
+                throw new IOException($"无法重命名原目录，请关闭正在使用它的软件后重试。{ex.Message}", ex);
+            }
         }
         catch
         {
-            TryCleanupPartialTarget(finalTarget);
+            DiscardCopy();
             throw;
-        }
-
-        if (copiedFiles != expectedFiles || copiedBytes != expectedBytes)
-        {
-            TryCleanupPartialTarget(finalTarget);
-            throw new IOException($"复制校验不一致（预期 {expectedFiles} 文件 / {expectedBytes} 字节，实际 {copiedFiles} / {copiedBytes}），已自动回滚清理目标目录。");
-        }
-
-        // === Step 3: Atomic Rename Source to .moving_bak ===
-        var backupPath = $"{normSource}.diskcat_moving_bak_{DateTime.Now:HHmmss}";
-        progress?.Report(new MoverProgressInfo { StepIndex = 3, StepTitle = "步骤 3/5：安全重命名原目录（检测占用）", Detail = backupPath, Percent = 80 });
-
-        try
-        {
-            Directory.Move(normSource, backupPath);
-        }
-        catch (Exception ex)
-        {
-            TryCleanupPartialTarget(finalTarget);
-            throw new IOException($"原目录正被其他程序占用，无法重命名（请先关闭对应软件再重试）。已自动撤回复制的目标目录。详情: {ex.Message}", ex);
         }
 
         // === Step 4: Create NTFS Junction & Verify ===
@@ -187,9 +203,11 @@ public sealed class JunctionMoverService
 
         try
         {
+            if (!OwnsCopy()) throw new IOException("目标盘或目标目录已变化。");
             Win32Native.CreateJunction(normSource, finalTarget);
             var resolved = Win32Native.GetJunctionTarget(normSource);
-            if (string.IsNullOrEmpty(resolved) || !Directory.Exists(normSource))
+            if (!string.Equals(resolved, finalTarget, StringComparison.OrdinalIgnoreCase) ||
+                !Directory.Exists(normSource) || !OwnsCopy())
                 throw new IOException("联接点校验失败");
         }
         catch (Exception ex)
@@ -202,8 +220,8 @@ public sealed class JunctionMoverService
                 Directory.Move(backupPath, normSource);
             }
             catch { }
-            TryCleanupPartialTarget(finalTarget);
-            throw new IOException($"创建 NTFS 联接失败，已将原目录完整还原: {ex.Message}", ex);
+            if (Directory.Exists(normSource) && !Win32Native.IsReparsePoint(normSource)) DiscardCopy();
+            throw new IOException($"创建 NTFS 联接失败：{ex.Message}", ex);
         }
 
         // === Step 5: Archive Old Directory into Quarantine (Zero Hard Delete!) ===
@@ -281,11 +299,11 @@ public sealed class JunctionMoverService
                     $"安全护栏拦截：目标盘目录本身已成为软链接或 NTFS Junction（{entry.TargetPath}），无法执行无损搬回。");
             }
 
-            var nestedTargetLink = PathGuard.FindUnsafeEntry(entry.TargetPath, _store.BaseDirectory, ct);
-            if (nestedTargetLink is not null)
+            var unsafeTarget = PathGuard.FindUnsafeEntry(entry.TargetPath, _store.BaseDirectory, ct);
+            if (unsafeTarget is not null)
             {
                 throw new InvalidOperationException(
-                    $"安全护栏拦截：目标盘目录包含受保护数据、无法读取的路径或嵌套 NTFS Junction（{nestedTargetLink}）。为防止搬回过程中静默丢失链接结构，已中止搬回操作。");
+                    $"安全护栏拦截：目标盘目录包含受保护数据、无法读取的路径或嵌套 NTFS Junction（{unsafeTarget}）。为防止搬回过程中静默丢失链接结构，已中止搬回操作。");
             }
 
             var (expectedBytes, expectedFiles) = MeasureDir(entry.TargetPath, ct);
@@ -296,11 +314,12 @@ public sealed class JunctionMoverService
                     throw new IOException("原磁盘剩余空间不足，无法搬回");
             }
 
-            var restoreTmp = $"{entry.OriginalPath}.diskcat_restore_{DateTime.Now:HHmmss}";
+            var restoreTmp = $"{entry.OriginalPath}.diskcat_restore_{Guid.NewGuid():N}";
             progress?.Report(new MoverProgressInfo { StepIndex = 2, StepTitle = "步骤 2/4：复制数据回原盘并校验", Detail = restoreTmp, Percent = 25 });
 
             long copiedBytes = 0;
             int copiedFiles = 0;
+            Win32Native.CreateNewDirectory(restoreTmp);
             try
             {
                 CopyDirectoryWithProgress(entry.TargetPath, restoreTmp, expectedBytes, ref copiedBytes, ref copiedFiles, progress, ct);
@@ -418,9 +437,9 @@ public sealed class JunctionMoverService
         ref long copiedBytes,
         ref int copiedFiles,
         IProgress<MoverProgressInfo>? progress,
-        CancellationToken ct)
+        CancellationToken ct,
+        Func<bool>? stillOwnsTarget = null)
     {
-        Directory.CreateDirectory(destDir);
         long lastTick = Environment.TickCount64;
 
         var stack = new Stack<(string Src, string Dst)>();
@@ -430,26 +449,32 @@ public sealed class JunctionMoverService
         {
             ct.ThrowIfCancellationRequested();
             var (src, dst) = stack.Pop();
-            Directory.CreateDirectory(dst);
+            if (!PathGuard.HasSafeChain(src) || PathGuard.IsProtectedChatData(src) || PathGuard.IsWeChatTemp(src))
+                throw new IOException("复制过程中源路径发生变化，已停止搬家。");
+            if (stillOwnsTarget?.Invoke() == false) throw new IOException("目标盘或目录已变化，已停止复制。");
+            if (dst != destDir) Win32Native.CreateNewDirectory(dst);
+            if (!PathGuard.HasSafeChain(dst)) throw new IOException("目标路径发生变化，已停止搬家。");
 
             foreach (var file in Directory.EnumerateFiles(src))
             {
                 ct.ThrowIfCancellationRequested();
-                if (Win32Native.IsReparsePoint(file)) continue;
+                if (Win32Native.IsReparsePoint(file) || PathGuard.IsProtectedChatData(file))
+                    throw new IOException("复制过程中发现链接或聊天数据库。");
                 var targetFile = Path.Combine(dst, Path.GetFileName(file));
-                File.Copy(file, targetFile, overwrite: true);
+                File.Copy(file, targetFile, overwrite: false);
                 var len = new FileInfo(targetFile).Length;
                 copiedBytes += len;
                 copiedFiles++;
 
                 var now = Environment.TickCount64;
-                if (progress is not null && now - lastTick >= 120)
+                if (now - lastTick >= 120)
                 {
+                    if (stillOwnsTarget?.Invoke() == false) throw new IOException("目标盘或目录已变化，已停止复制。");
                     lastTick = now;
                     double pct = expectedTotalBytes > 0
                         ? 15 + 60.0 * Math.Min(1.0, (double)copiedBytes / expectedTotalBytes)
                         : 50;
-                    progress.Report(new MoverProgressInfo
+                    progress?.Report(new MoverProgressInfo
                     {
                         StepIndex = 2,
                         StepTitle = "正在复制文件...",
@@ -461,7 +486,7 @@ public sealed class JunctionMoverService
 
             foreach (var sub in Directory.EnumerateDirectories(src))
             {
-                if (Win32Native.IsReparsePoint(sub)) continue;
+                if (Win32Native.IsReparsePoint(sub)) throw new IOException("复制过程中发现目录联接。");
                 var targetSub = Path.Combine(dst, Path.GetFileName(sub));
                 stack.Push((sub, targetSub));
             }

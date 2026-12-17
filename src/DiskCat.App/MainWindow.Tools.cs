@@ -18,6 +18,54 @@ public partial class MainWindow
 
     // ==================== JUNCTION MOVER ====================
 
+    private CancellationTokenSource? _moverPathCts;
+    private bool _settingSuggestion;
+    private bool _manualTarget;
+    private bool _scanningMover;
+
+    private void MoverPath_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_settingSuggestion || !IsLoaded || _isMoverBusy) return;
+        if (sender == MoverTargetBox) _manualTarget = true;
+        _ = RefreshMoverPathAsync();
+    }
+
+    private async Task RefreshMoverPathAsync()
+    {
+        _moverPathCts?.Cancel();
+        using var request = new CancellationTokenSource();
+        _moverPathCts = request;
+        var ct = request.Token;
+        var source = MoverSourceBox.Text.Trim();
+        try
+        {
+            await Task.Delay(180, ct);
+            string status;
+            if (_manualTarget)
+            {
+                var check = await _moverService.TargetPolicy.CheckTargetAsync(source, MoverTargetBox.Text.Trim(), ct);
+                if (ct.IsCancellationRequested) return;
+                status = !check.Allowed ? check.Reason : check.SameVolume
+                    ? "源和目标在同一卷，搬家无法释放该卷空间。" : "目标盘可用，搬家前请先关闭相关软件。";
+            }
+            else
+            {
+                var suggestion = await _moverService.TargetPolicy.SuggestTargetAsync(source, ct);
+                if (ct.IsCancellationRequested || _manualTarget || _isMoverBusy) return;
+                _settingSuggestion = true;
+                try { MoverTargetBox.Text = suggestion ?? ""; }
+                finally { _settingSuggestion = false; }
+                status = suggestion is null ? "未找到可用的本地固定盘，请选择目标目录" : "已推荐本地固定盘，搬家前请先关闭相关软件。";
+            }
+            if (!_scanningMover && !_isMoverBusy) MoverStatusText.Text = status;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        finally
+        {
+            if (_moverPathCts == request) _moverPathCts = null;
+        }
+    }
+
     private void MoverBrowseSource_Click(object sender, RoutedEventArgs e)
     {
         var dlg = new OpenFolderDialog { Title = "选择要从 C 盘无损搬家的源目录" };
@@ -29,12 +77,19 @@ public partial class MainWindow
     {
         var dlg = new OpenFolderDialog { Title = "选择目标盘存放目录（将在此目录内创建同名子目录）" };
         if (dlg.ShowDialog() == true)
-            MoverTargetBox.Text = dlg.FolderName;
+        {
+            _manualTarget = true;
+            if (MoverTargetBox.Text == dlg.FolderName) _ = RefreshMoverPathAsync();
+            else MoverTargetBox.Text = dlg.FolderName;
+        }
     }
 
     private async void MoverScanCandidates_Click(object sender, RoutedEventArgs e)
     {
+        if (_isMoverBusy || _scanningMover) return;
+        _scanningMover = true;
         MoverScanCandidatesBtn.IsEnabled = false;
+        MoverExecuteBtn.IsEnabled = false;
         MoverStatusText.Text = "正在扫描 AppData 与用户目录下的大文件夹 (>100MB)...";
         try
         {
@@ -48,7 +103,9 @@ public partial class MainWindow
         }
         finally
         {
-            MoverScanCandidatesBtn.IsEnabled = true;
+            _scanningMover = false;
+            MoverScanCandidatesBtn.IsEnabled = !_isMoverBusy;
+            MoverExecuteBtn.IsEnabled = !_isMoverBusy;
         }
     }
 
@@ -78,22 +135,41 @@ public partial class MainWindow
             return;
         }
 
-        if (MessageBox.Show(
-            $"即将执行 5 步安全无损搬家：\n\n源目录：{src}\n迁往目录：{dstParent}\n\n流程：完整复制校验 → 重命名原目录（若有软件占用将安全中止）→ 原位建 NTFS Junction 联接 → 旧原目录移入隔离区。\n\n请确认使用该目录的软件已关闭，是否开始？",
-            "无损搬家确认", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
-            return;
-
-        if (!TryBeginExclusiveTransaction("C 盘大目录无损搬家", out var txScope)) return;
-
         _isMoverBusy = true;
+        IDisposable? txScope = null;
         try
         {
             SetMoverActionControlsEnabled(false);
+            MoverStatusText.Text = "正在校验源目录和目标盘…";
+            var check = await _moverService.TargetPolicy.CheckTargetAsync(src, dstParent);
+            if (!IsLoaded) return;
+            if (!check.Allowed)
+            {
+                MoverStatusText.Text = check.Reason;
+                MessageBox.Show(check.Reason, "搬家预检未通过", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            dstParent = check.NormalizedPath;
+            var warning = check.SameVolume ? "\n\n注意：源和目标在同一卷，搬家无法释放该卷空间。" : "";
+            MoverStatusText.Text = "目标盘校验通过，请确认搬家。";
+            if (MessageBox.Show(
+                $"即将执行 5 步安全无损搬家：\n\n源目录：{src}\n迁往目录：{dstParent}{warning}\n\n流程：完整复制校验 → 重命名原目录（若有软件占用将安全中止）→ 原位建 NTFS Junction 联接 → 旧原目录移入隔离区。\n\n请确认使用该目录的软件已关闭，是否开始？",
+                "无损搬家确认", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
+            {
+                MoverStatusText.Text = "已取消搬家。";
+                return;
+            }
+            if (!TryBeginExclusiveTransaction("C 盘大目录无损搬家", out txScope))
+            {
+                MoverStatusText.Text = "其他文件操作正在进行，请稍后再试。";
+                return;
+            }
             MoverProgressBar.Visibility = Visibility.Visible;
             MoverProgressBar.Value = 5;
 
             var progress = new Progress<MoverProgressInfo>(p =>
             {
+                if (!_isMoverBusy) return;
                 MoverProgressBar.Value = p.Percent;
                 MoverStatusText.Text = $"{p.StepTitle} · {p.Detail}";
             });
@@ -101,7 +177,7 @@ public partial class MainWindow
             MovedJunctionEntry entry;
             using (txScope)
             {
-                entry = await _moverService.MoveWithJunctionAsync(src, dstParent, progress);
+                entry = await _moverService.MoveWithJunctionAsync(src, dstParent, check.VolumeId, progress);
             }
 
             RefreshManagedJunctions();
@@ -111,7 +187,7 @@ public partial class MainWindow
             if (string.IsNullOrEmpty(entry.BackupArchiveWarning))
             {
                 MessageBox.Show(
-                    $"无损搬家成功！\n\n原路径（已建 NTFS Junction）：{entry.OriginalPath}\n实际数据位置：{entry.TargetPath}\n搬迁体积：{FormatHelper.FormatBytes(entry.SizeBytes)}\n\n原目录的旧备份已安全存放在「专属隔离区」，确认软件运行正常后清空隔离区即可释放 C 盘空间。",
+                    $"无损搬家成功！\n\n原路径（已建 NTFS Junction）：{entry.OriginalPath}\n实际数据位置：{entry.TargetPath}\n搬迁体积：{FormatHelper.FormatBytes(entry.SizeBytes)}\n\n原目录的旧备份已安全存放在「专属隔离区」，确认软件运行正常后可清空隔离区。{(check.SameVolume ? "本次同卷搬家无法释放该卷空间。" : "")}",
                     "搬家完成", MessageBoxButton.OK, MessageBoxImage.Information);
             }
             else
@@ -123,8 +199,8 @@ public partial class MainWindow
         }
         catch (Exception ex)
         {
-            MoverStatusText.Text = $"搬家未完成（已安全回滚）：{ex.Message}";
-            MessageBox.Show($"搬家已中止且保持原目录完好：\n\n{ex.Message}", "无损搬家提示", MessageBoxButton.OK, MessageBoxImage.Warning);
+            MoverStatusText.Text = $"搬家未完成：{ex.Message}";
+            MessageBox.Show($"搬家未完成：\n\n{ex.Message}", "无损搬家提示", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
         finally
         {
@@ -137,8 +213,12 @@ public partial class MainWindow
 
     private void SetMoverActionControlsEnabled(bool enabled)
     {
-        MoverExecuteBtn.IsEnabled = enabled;
-        MoverScanCandidatesBtn.IsEnabled = enabled;
+        if (!enabled) _moverPathCts?.Cancel();
+        MoverSourceBox.IsEnabled = MoverTargetBox.IsEnabled = enabled;
+        MoverBrowseSourceBtn.IsEnabled = MoverBrowseTargetBtn.IsEnabled = enabled;
+        MoverCandidatesGrid.IsEnabled = enabled;
+        MoverExecuteBtn.IsEnabled = enabled && !_scanningMover;
+        MoverScanCandidatesBtn.IsEnabled = enabled && !_scanningMover;
         ManagedJunctionsGrid.IsEnabled = enabled;
     }
 
@@ -176,6 +256,7 @@ public partial class MainWindow
 
             var progress = new Progress<MoverProgressInfo>(p =>
             {
+                if (!_isMoverBusy) return;
                 MoverProgressBar.Value = p.Percent;
                 MoverStatusText.Text = $"{p.StepTitle} · {p.Detail}";
             });
