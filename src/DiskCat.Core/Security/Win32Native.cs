@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
+using DiskCat.Core.Models;
 
 namespace DiskCat.Core.Security;
 
@@ -15,7 +16,7 @@ public enum ExplorerLocateStatus
     Failed
 }
 
-public static class Win32Native
+public static partial class Win32Native
 {
     private const uint GENERIC_READ = 0x80000000;
     private const uint GENERIC_WRITE = 0x40000000;
@@ -23,6 +24,58 @@ public static class Win32Native
     private const uint OPEN_EXISTING = 3;
     private const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
     private const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    private struct HandleInfo
+    {
+        public FileAttributes Attributes;
+        public long Created, Accessed, Written;
+        public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out HandleInfo info);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetFileInformationByHandle(SafeFileHandle handle, int infoClass, byte[] data, int size);
+
+    // No sharing, no link traversal. Keep the verified file open until the same-volume rename completes.
+    internal static TempFileStamp? CheckChatTemp(string path, TempFileStamp? expected = null, string? destination = null)
+    {
+        var dir = Path.GetDirectoryName(path);
+        var account = Path.GetDirectoryName(dir);
+        var stem = Path.GetFileNameWithoutExtension(path);
+        if (account is null || !Path.GetFileName(dir)!.Equals("temp", StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(Path.GetFileName(Path.GetDirectoryName(account)), "xwechat_files", StringComparison.OrdinalIgnoreCase) ||
+            !Path.GetExtension(path).Equals(".tmp", StringComparison.OrdinalIgnoreCase) ||
+            stem.Length == 0 || !stem.All(c => char.IsLetterOrDigit(c) || c is '_' or '-') ||
+            stem.Contains("attach", StringComparison.OrdinalIgnoreCase) ||
+            stem.EndsWith("-wal", StringComparison.OrdinalIgnoreCase) || stem.EndsWith("-shm", StringComparison.OrdinalIgnoreCase) ||
+            !PathGuard.HasSafeChain(Path.Combine(account, "db_storage")) ||
+            !PathGuard.HasSafeChain(path, directory: false))
+            return null;
+
+        const uint deleteAccess = 0x10000;
+        using var handle = CreateFileW(path, GENERIC_READ | deleteAccess, 0, IntPtr.Zero,
+            OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
+        if (handle.IsInvalid || !GetFileInformationByHandle(handle, out var info) ||
+            (info.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0 || info.Links != 1)
+            return null;
+
+        var stamp = new TempFileStamp(info.Volume, ((ulong)info.IndexHigh << 32) | info.IndexLow,
+            ((long)info.SizeHigh << 32) | info.SizeLow, info.Written, info.Created);
+        if (destination is null) return stamp;
+        if (expected != stamp || !PathGuard.HasSafeChain(Path.GetDirectoryName(destination)!)) return null;
+
+        // FILE_RENAME_INFO: zero flags (never replace), null root handle, byte length, UTF-16 path.
+        int lengthOffset = 2 * IntPtr.Size;
+        int byteCount = Encoding.Unicode.GetByteCount(destination);
+        byte[] data = new byte[lengthOffset + 4 + byteCount + 2];
+        BitConverter.TryWriteBytes(data.AsSpan(lengthOffset), byteCount);
+        Encoding.Unicode.GetBytes(destination, data.AsSpan(lengthOffset + 4));
+        const int fileRenameInfo = 3;
+        return SetFileInformationByHandle(handle, fileRenameInfo, data, data.Length) ? stamp : null;
+    }
 
     private const uint FSCTL_SET_REPARSE_POINT = 0x000900A4;
     private const uint FSCTL_GET_REPARSE_POINT = 0x000900A8;
@@ -117,6 +170,18 @@ public static class Win32Native
         {
             return false;
         }
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetLongPathNameW(string path, StringBuilder longPath, uint capacity);
+
+    internal static bool MatchesLongName(string path, string segment)
+    {
+        // Ancestors have already been checked. A longer result cannot match this segment.
+        var buffer = new StringBuilder(path.Length + 1);
+        uint length = GetLongPathNameW(path, buffer, (uint)buffer.Capacity);
+        return length > 0 && length < buffer.Capacity &&
+            string.Equals(Path.GetFileName(buffer.ToString()), segment, StringComparison.OrdinalIgnoreCase);
     }
 
     public static bool TryGetFreeDiskSpace(string directoryPath, out long freeBytesAvailable, out long totalBytes)

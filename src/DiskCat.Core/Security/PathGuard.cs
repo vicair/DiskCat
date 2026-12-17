@@ -283,15 +283,132 @@ public static class PathGuard
     public static bool IsProtectedChatData(string path)
     {
         var norm = Normalize(path);
-        var lower = norm.ToLowerInvariant();
-        if (lower.EndsWith("\\msg", StringComparison.Ordinal))
+        if (norm.EndsWith(@"\msg", StringComparison.OrdinalIgnoreCase) ||
+            norm.EndsWith(@"\db_storage", StringComparison.OrdinalIgnoreCase) ||
+            norm.Contains(@"\db_storage\", StringComparison.OrdinalIgnoreCase))
             return true;
         foreach (var token in ProtectedChatDataTokens)
         {
-            if (lower.Contains(token.ToLowerInvariant(), StringComparison.Ordinal))
+            if (norm.Contains(token, StringComparison.OrdinalIgnoreCase))
                 return true;
         }
         return false;
+    }
+
+    // Configuration values and mover input are literal paths. Never expand variables or resolve "..".
+    internal static bool TryLocalPath(string? value, out string path)
+    {
+        path = "";
+        if (value is not { Length: >= 3 } || !char.IsAsciiLetter(value[0]) ||
+            value[1] != ':' || value[2] is not ('\\' or '/') || value.Contains('%'))
+            return false;
+
+        var parts = value[3..].Split(['\\', '/'], StringSplitOptions.RemoveEmptyEntries);
+        foreach (var part in parts)
+        {
+            if (AmbiguousSegment(part) || part.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+                return false;
+            var stem = part.Split('.')[0].TrimEnd().ToUpperInvariant();
+            if (stem is "CON" or "PRN" or "AUX" or "NUL" or "CONIN$" or "CONOUT$" ||
+                (stem.Length == 4 && stem[..3] is "COM" or "LPT" && char.IsDigit(stem[3])))
+                return false;
+        }
+        path = char.ToUpperInvariant(value[0]) + @":\" + string.Join('\\', parts);
+        return true;
+    }
+
+    // Trailing dots/spaces and DOS short aliases can refer to a different protected long name.
+    private static bool AmbiguousSegment(string part)
+    {
+        var stem = Path.GetFileNameWithoutExtension(part);
+        int tilde = stem.LastIndexOf('~');
+        return part.EndsWith('.') || part.EndsWith(' ') ||
+            (stem.Length <= 8 && tilde > 0 && tilde + 1 < stem.Length && char.IsAsciiDigit(stem[tilde + 1]));
+    }
+
+    // Check from the root down. Only a missing suffix is allowed for a proposed destination.
+    internal static bool HasSafeChain(string path, bool allowMissing = false, bool directory = true)
+    {
+        try
+        {
+            var root = Path.GetPathRoot(path);
+            if (string.IsNullOrEmpty(root) || !Path.IsPathFullyQualified(path)) return false;
+            if ((File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0) return false;
+            var parts = path[root.Length..].Split(['\\', '/'], StringSplitOptions.RemoveEmptyEntries);
+            var current = root;
+            for (int i = 0; i < parts.Length; i++)
+            {
+                var part = parts[i];
+                if (part.EndsWith('.') || part.EndsWith(' ')) return false;
+                current = Path.Combine(current, part);
+                FileAttributes attrs;
+                try { attrs = File.GetAttributes(current); }
+                catch (IOException ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+                {
+                    return allowMissing && !parts.Skip(i).Any(AmbiguousSegment);
+                }
+                if ((attrs & FileAttributes.ReparsePoint) != 0) return false;
+                // A real name such as notes~1 is safe only if it is the long name on disk.
+                if (AmbiguousSegment(part) && !Win32Native.MatchesLongName(current, part)) return false;
+                if ((attrs & FileAttributes.Directory) == 0 && (directory || i != parts.Length - 1)) return false;
+            }
+            return true;
+        }
+        catch { return false; }
+    }
+
+    internal static bool IsWeChatTemp(string path)
+    {
+        path = Normalize(path);
+        if (!path.Contains(@"\xwechat_files\", StringComparison.OrdinalIgnoreCase)) return false;
+        var parts = path.Split('\\');
+        for (int i = 0; i + 2 < parts.Length; i++)
+            if (parts[i].Equals("xwechat_files", StringComparison.OrdinalIgnoreCase) &&
+                parts[i + 2].Equals("temp", StringComparison.OrdinalIgnoreCase))
+                return true;
+        return false;
+    }
+
+    internal static bool IsPrivatePath(string path, string appDataDir) =>
+        IsQuarantineOrInternalPath(path, appDataDir) || IsSubPathOrEqual(path, appDataDir);
+
+    internal static bool IsForbiddenDestination(string path, string appDataDir) =>
+        IsHardProtected(path, out _) || IsProtectedCacheRootSelf(path, out _) ||
+        IsSubPathOrEqual(path, SystemRoot) || IsSubPathOrEqual(path, ProgramFiles) ||
+        IsSubPathOrEqual(path, ProgramFilesX86) || IsPrivatePath(path, appDataDir) ||
+        IsProtectedChatData(path) || IsWeChatTemp(path);
+
+    // Every whole-directory operation must inspect descendants, even if the caller supplies a size
+    // or is archiving a mover backup. Stop before entering any protected or unreadable subtree.
+    internal static string? FindUnsafeEntry(string root, string appDataDir, CancellationToken ct,
+        Func<string, bool>? excluded = null)
+    {
+        var pending = new Stack<string>();
+        pending.Push(root);
+        var current = root;
+        try
+        {
+            if (!HasSafeChain(root, directory: false)) return root;
+            while (pending.TryPop(out var path))
+            {
+                ct.ThrowIfCancellationRequested();
+                current = path;
+                var attrs = File.GetAttributes(path);
+                if ((attrs & FileAttributes.ReparsePoint) != 0 || IsProtectedChatData(path) ||
+                    IsWeChatTemp(path) || IsPrivatePath(path, appDataDir) ||
+                    IsHardProtected(path, out _) || excluded?.Invoke(path) == true)
+                    return path;
+                if ((attrs & FileAttributes.Directory) != 0)
+                    foreach (var child in Directory.EnumerateFileSystemEntries(path))
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        pending.Push(child);
+                    }
+            }
+            return null;
+        }
+        catch (OperationCanceledException) { throw; }
+        catch { return current; }
     }
 
     public static bool IsQuarantineOrInternalPath(string path, string appDataDir)

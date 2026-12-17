@@ -1,9 +1,11 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text;
 using DiskCat.Core.Models;
 using DiskCat.Core.Security;
 using DiskCat.Core.Services;
 using DiskCat.Core.Storage;
+using Microsoft.Win32.SafeHandles;
 
 namespace DiskCat.Tests;
 
@@ -30,7 +32,7 @@ internal static class Program
             var quarantine = new QuarantineService(store);
             var scanner = new SpaceScannerService(store);
             var ruleCleaner = new RuleCleanerService(store, quarantine);
-            var mover = new JunctionMoverService(store, quarantine);
+            var mover = new JunctionMoverService(store, quarantine, new TestVolumes().ForSandbox(store));
             var snapshots = new SnapshotDiffService(store, scanner);
             var deduper = new DuplicateFinderService(store);
 
@@ -49,6 +51,10 @@ internal static class Program
             RunTest("13. [QA #5] BuildWslCompactScript 特殊字符单引号 here-string PowerShell 实测验证", () => TestWslCompactScriptEscaping());
             RunTest("14. [QA #6] rules.json 损坏备份告警与 audit.ndjson 逐行容错测试", () => TestStorageCorruptFallbackAndAuditLineTolerance(sandboxRoot));
             await RunTestAsync("15. [v1.1 UX] 规则单路径条目计数（排除/保护/软链）与资源管理器路径解析测试", () => TestRulePathCountsAndExplorerResolve(sandboxRoot));
+            await RunTestAsync("16. QQ / 微信迁移配置、模板、计数与重扫", () => TestChatResolution(sandboxRoot));
+            await RunTestAsync("17. 聊天库、临时文件身份与隔离还原", () => TestChatProtection(sandboxRoot));
+            await RunTestAsync("18. 搬家推荐与手选目标盘矩阵", () => TestMoverPolicy(sandboxRoot));
+            await RunTestAsync("19. 搬家预检、掉盘和换卷保护", () => TestMoverVolumeChanges(sandboxRoot));
         }
         finally
         {
@@ -1377,5 +1383,468 @@ internal static class Program
                    !rBad.SelectTarget,
                 $"Unrooted/invalid path must return NotFound with fallback=true (input='{badPath.Replace("\0", "\\0")}'), got Status={rBad.Status}, Path={rBad.ResolvedPath}");
         }
+    }
+
+    private static string Sample(string path, int size = 10)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllBytes(path, new byte[size]);
+        return path;
+    }
+
+    private static CleanupRule ChatRule(string id) => DefaultRulesProvider.CreateDefaultRules().Single(r => r.Id == id);
+
+    private static async Task TestChatResolution(string sandbox)
+    {
+        var root = Path.Combine(sandbox, "chat16");
+        string At(string path) => Path.Combine(root, path);
+        var store = new AppDataStore(At("app"));
+        var q = new QuarantineService(store);
+        int reads = 0;
+        var sources = new ChatConfigSources(At("home"), At("文档"), At("public"), At("roaming"),
+            () => { reads++; return At(@"回退\WeChat Files"); });
+        var cleaner = new RuleCleanerService(store, q, sources);
+        Task<List<RuleScanMatch>> Scan() => cleaner.ScanRulesAsync([RuleCategory.ChatAppCache]);
+        var qq = ChatRule("chat-qq-cache");
+        var wx = ChatRule("chat-wechat-cache");
+        qq.Risk = wx.Risk = RiskLevel.Safe;
+        qq.DefaultSelected = wx.DefaultSelected = true;
+        var ini = Sample(At(@"public\Tencent\QQ\UserDataInfo.ini"));
+        var qqRoot = At("自定义 QQ");
+        string QqConfig(string path, int type = 2) => $"[UserDataSet]\r\nUserDataSavePathType={type}\r\nUserDataSavePath={path}";
+        File.WriteAllBytes(ini, CodePagesEncodingProvider.Instance.GetEncoding(936)!.GetBytes(QqConfig(qqRoot)));
+        Sample(At(@"自定义 QQ\123456\Image\C2C\file.bin"));
+        Sample(At(@"自定义 QQ\777777\Image\Group2\pic.jpg"));
+        Sample(At(@"自定义 QQ\shared\Image\C2C\keep.jpg"));
+        Sample(At(@"自定义 QQ\123456\Image\C2C\nt_db\keep"));
+        Sample(At(@"文档\Tencent Files\888888\nt_qq\nt_data\Pic\pic.jpg"));
+        Sample(At(@"home\Documents\Tencent Files\888888\Image\C2C\pic.jpg"));
+        Sample(At(@"roaming\Tencent\QQ\Temp\fixed.bin"));
+        var oldIni = Sample(At(@"roaming\Tencent\WeChat\All Users\config\3ebffe94.ini"));
+        File.WriteAllText(oldIni, At("微信 迁移"), Encoding.Unicode);
+        Sample(At(@"微信 迁移\WeChat Files\wxid_1\FileStorage\Cache\legacy"));
+        Sample(At(@"微信 迁移\WeChat Files\wxid_1\FileStorage\General\Data\legacy"));
+        Sample(At(@"回退\WeChat Files\wxid_2\FileStorage\Temp\fallback"));
+        var modernIni = Sample(At(@"roaming\Tencent\xwechat\config\path.ini"));
+        File.WriteAllText(modernIni, At("迁移4"), Encoding.UTF8);
+        var secondIni = Sample(At(@"roaming\Tencent\xwechat\config\second.ini"));
+        File.WriteAllText(secondIni, At(@"迁移4\XWECHAT_FILES"));
+        File.WriteAllText(Sample(At(@"roaming\Tencent\xwechat\config\bad.ini")), At(@"坏配置\..\坏配置"));
+        File.WriteAllText(Sample(At(@"roaming\Tencent\xwechat\config\big.ini")), At(@"坏配置") + new string(' ', 17000));
+        File.WriteAllText(Sample(At(@"roaming\Tencent\xwechat\config\sub\hidden.ini")), At(@"坏配置"));
+        foreach (var prefix in new[] { "迁移4", "home", "文档", "坏配置" })
+        {
+            Directory.CreateDirectory(At(prefix + @"\xwechat_files\wxid_1\db_storage"));
+            Sample(At(prefix + @"\xwechat_files\wxid_1\cache\abc"));
+            Sample(At(prefix + @"\xwechat_files\wxid_1\temp\ok.tmp"));
+            Sample(At(prefix + @"\xwechat_files\wxid_1\cache\excluded.db"));
+            Sample(At(prefix + @"\xwechat_files\wxid_1\cache\attach\keep"));
+            Sample(At(prefix + @"\xwechat_files\wxid_fake\cache\keep"));
+        }
+        var custom = Sample(At(@"custom\child\ok"));
+        wx.PathPatterns.AddRange([At("custom"), At("CUSTOM"), custom]);
+        store.SaveRules([qq, wx]);
+        var before = File.ReadAllBytes(store.RulesFilePath);
+        List<RuleScanMatch> rows;
+        using (File.Open(oldIni, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
+            rows = await Scan();
+        Assert(rows.Count == 2 && reads == 0, "Unique rows, valid ini must take priority over registry");
+        foreach (var row in rows)
+        {
+            int expected = row.Rule.Id == qq.Id ? 5 : 9;
+            Assert(row.ItemCount == expected && row.TotalBytes == expected * 10 &&
+                row.PathSizes.Values.Sum() == row.TotalBytes && row.PathItemCounts.Values.Sum() == row.ItemCount &&
+                row.MatchedPaths.Count == expected, $"Unexpected count for {row.Rule.Id}: {row.ItemCount}, {string.Join(", ", row.MatchedPaths)}");
+            Assert(!row.IsSelected && !row.Rule.DefaultSelected && row.Rule.Risk >= RiskLevel.Moderate, "Derived paths auto-selected");
+        }
+        Assert(before.SequenceEqual(File.ReadAllBytes(store.RulesFilePath)), "Valid rules.json was changed");
+        File.WriteAllText(secondIni, At("坏配置"));
+        var conflicted = (await Scan()).Single(r => r.Rule.Id == wx.Id);
+        Assert(conflicted.ItemCount == 7 && conflicted.MatchedPaths.All(p =>
+            !p.StartsWith(At("迁移4")) && !p.StartsWith(At("坏配置"))) &&
+            conflicted.MatchedPaths.Any(p => p.StartsWith(At("home"))) &&
+            conflicted.MatchedPaths.Any(p => p.StartsWith(At("文档"))), "Conflicting WeChat 4 roots affected standard paths");
+        File.WriteAllText(secondIni, At("迁移4"));
+        File.WriteAllText(oldIni, "mYdOcUmEnT:");
+        var standard = (await Scan()).Single(r => r.Rule.Id == wx.Id);
+        Assert(reads == 0 && standard.MatchedPaths.All(p => !p.StartsWith(At("回退"))),
+            "MyDocument: must not read stale registry settings");
+        File.WriteAllText(oldIni, "D:");
+        File.WriteAllText(ini, QqConfig(qqRoot, 1));
+        wx.PathPatterns.RemoveAll(p => p.EndsWith(@"\Temp", StringComparison.OrdinalIgnoreCase));
+        store.SaveRules([wx, qq]);
+        var again = await Scan();
+        Assert(reads == 1 && again.Single(r => r.Rule.Id == wx.Id).ItemCount == 4 &&
+            again.Single(r => r.Rule.Id == qq.Id).ItemCount == 3, "Removed templates or stale QQ roots still active");
+        wx.PathPatterns.Add(@"%USERPROFILE%\Documents\WeChat Files\*\FileStorage\Temp");
+        var newRoot = At(@"新目录\Tencent Files");
+        Sample(Path.Combine(newRoot, @"1212\Image\C2C\extra"));
+        Directory.CreateDirectory(At(@"新目录\2025"));
+        File.WriteAllText(ini, QqConfig(At("新目录")));
+        store.SaveRules([wx, qq]);
+        again = await Scan();
+        Assert(again.Single(r => r.Rule.Id == wx.Id).MatchedPaths.Any(p => p.StartsWith(At("回退"))) &&
+            again.Single(r => r.Rule.Id == qq.Id).MatchedPaths.Any(p => p.StartsWith(newRoot)), "Fallback or named QQ root missed");
+        Sample(At(@"新目录\1234\nt_qq\nt_data\Pic\other"));
+        Assert((await cleaner.ScanRulesAsync([RuleCategory.ChatAppCache])).Single(r => r.Rule.Id == qq.Id)
+            .MatchedPaths.All(p => !p.StartsWith(At("新目录"))), "Two genuine QQ layouts must remain ambiguous");
+        int readsBeforeDisable = reads;
+        File.WriteAllText(ini, QqConfig(qqRoot) + "\nUserDataSavePath=" + newRoot);
+        wx.Enabled = false;
+        store.SaveRules([qq, wx]);
+        Assert((await Scan()).Single().ItemCount == 3 && reads == readsBeforeDisable, "Ambiguous or disabled config accepted");
+        File.WriteAllText(ini, QqConfig(qqRoot));
+        var copy = ChatRule(qq.Id);
+        store.SaveRules([qq, copy]);
+        Assert((await Scan()).All(m => m.MatchedPaths.All(p => !p.StartsWith(qqRoot))), "Duplicate IDs triggered derivation");
+        copy.Id = "";
+        qq.CleanContentsOnly = false;
+        store.SaveRules([qq, copy]);
+        Assert((await Scan()).All(m => m.MatchedPaths.All(p => !p.StartsWith(qqRoot))), "Custom rules triggered derivation");
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetShortPathNameW(string path, StringBuilder shortPath, uint capacity);
+
+    private static void TestShortTempPattern()
+    {
+        // The system temp volume may support 8.3 names even when the workspace volume does not.
+        var temp = Directory.CreateTempSubdirectory("DiskCat_LongTemp_");
+        var sample = Path.Combine(temp.FullName, "probe.tmp");
+        try
+        {
+            File.WriteAllText(sample, "short path rule");
+            var buffer = new StringBuilder(32768);
+            var length = GetShortPathNameW(temp.FullName, buffer, (uint)buffer.Capacity);
+            Assert(length > 0 && length < buffer.Capacity, "Unable to query temporary directory short name");
+            string shortTemp = buffer.ToString();
+            if (Path.GetFileName(shortTemp).Equals(temp.Name, StringComparison.OrdinalIgnoreCase))
+            {
+                Console.WriteLine("[SKIP] #17 TEMP volume did not assign an 8.3 alias");
+                return;
+            }
+            Assert(!PathGuard.HasSafeChain(shortTemp), "A real 8.3 alias must fail the literal chain check");
+            var matches = RuleCleanerService.ExpandPattern(Path.Combine(shortTemp, "*.tmp"));
+            Assert(matches.Count == 1 && string.Equals(PathGuard.Normalize(sample), matches.Single(), StringComparison.OrdinalIgnoreCase),
+                "Wildcard expansion must normalize the short TEMP prefix to the actual long path");
+            Console.WriteLine("[INFO] #17 real TEMP short alias and wildcard verified");
+        }
+        finally
+        {
+            File.Delete(sample);
+            temp.Delete();
+        }
+    }
+
+    private static async Task TestChatProtection(string sandbox)
+    {
+        var root = Path.Combine(sandbox, "chat17");
+        string At(string path) => Path.Combine(root, path);
+        var store = new AppDataStore(At("app"));
+        var q = new QuarantineService(store);
+        var cleaner = new RuleCleanerService(store, q, new(At("profile"), At("docs"), At("common"), At("roam"), () => null));
+        Assert(PathGuard.IsWeChatTemp("D:/xwechat_files/wxid_1/temp") &&
+            PathGuard.IsWeChatTemp("D:/xwechat_files/wxid_1/temp/doc.tmp"), "Forward slash WeChat temp guard");
+        var disguised = At(@"DB_STO~1.A~B\data");
+        Assert(!PathGuard.TryLocalPath(disguised, out _) && !PathGuard.HasSafeChain(disguised, allowMissing: true),
+            "A tilde in the extension must not mask the DOS alias in the stem");
+        var notes = At("notes~1");
+        var draft = Sample(Path.Combine(notes, "draft~1.tmp"));
+        Sample(Path.Combine(notes, "copy.tmp"));
+        Assert(PathGuard.HasSafeChain(notes) && PathGuard.HasSafeChain(draft.Replace('\\', '/'), directory: false),
+            "A real long name containing ~1 must not be blocked");
+        var duplicates = await new DuplicateFinderService(store).FindDuplicatesAsync(notes, 1);
+        Assert(duplicates.Single().Files.Any(f => f.FullPath == draft), "Real ~1 name missing from duplicate results");
+        foreach (var literal in new[] { draft, notes })
+        {
+            var entry = q.MoveToQuarantine(literal, "test", "literal long name", out var error);
+            Assert(entry is not null && q.RestoreEntries([entry.Id]).SucceededCount == 1 && File.Exists(draft),
+                $"Real long name failed quarantine round trip: {error}");
+        }
+        TestShortTempPattern();
+        var ini = Sample(At(@"roam\Tencent\xwechat\config\save.ini"));
+        File.WriteAllText(ini, At("data"));
+        const string account = @"data\xwechat_files\wxid_demo";
+        string Temp(string name) => At(account + @"\temp\" + name);
+        var secret = Sample(At(account + @"\DB_Storage\sub\keep.bin"));
+        Sample(At(account + @"\DB_Storage\sub\duplicate.bin"));
+        var nested = Sample(At(@"parent\sub\db_storage\chat.bin"));
+        var db = At(account + @"\DB_Storage");
+        Assert(PathGuard.IsProtectedChatData(db) && PathGuard.IsProtectedChatData(db + "\\") &&
+            PathGuard.IsProtectedChatData(@"\\?\" + secret) && PathGuard.IsProtectedChatData(@"\\.\" + db) &&
+            !PathGuard.IsProtectedChatData(db + "_old"), "db_storage guard boundary");
+        foreach (var invalid in new[] { "D:", @"D:relative", @"\\host\folder", @"\\?\C:\dir", @"C:\..\data",
+                     @"C:\windows\*", @"C:\%USERNAME%", "C:\\a\0b", @"C:\a:stream", @"C:\a.\b", @"C:\DB_STO~1\data" })
+            Assert(!PathGuard.TryLocalPath(invalid, out _), "Invalid path accepted: " + invalid);
+        var kept = new[] { "locked.tmp", "inuse.tmp", "changed.tmp", "replace.tmp", "report.pdf.tmp", "chat.db-wal.tmp",
+            "attach.tmp", "unknown", "new.tmp", @"attachment\ok.tmp" };
+        foreach (var name in kept.Where(n => n != "new.tmp")) Sample(Temp(name));
+        var good = Sample(Temp("safe_1.tmp"), 12);
+        var safeSibling = Sample(At(account + @"\cache\sub\safe"));
+        var hidden = Sample(At(account + @"\cache\sub\db_storage\secret"));
+        var external = Sample(At(@"outside\nested\keep.bin"));
+        Win32Native.CreateJunction(At(account + @"\cache\link"), At("outside"));
+        Win32Native.CreateJunction(At(@"data\xwechat_files\other"), At(account));
+        Win32Native.CreateJunction(At(@"alias"), At("data"));
+        Assert(!PathGuard.HasSafeChain(At(@"alias\xwechat_files\wxid_demo\cache").Replace('\\', '/')),
+            "Forward slash paths must still reject junction ancestors");
+        File.WriteAllText(Sample(At(@"roam\Tencent\xwechat\config\unsafe.ini")), At("alias"));
+        foreach (var path in new[] { secret, db, At("parent"), At(account), At(account + @"\cache"), At("data"), good,
+                     At(account + @"\temp"), At(account + @"\cache\link\nested"), At(@"alias\xwechat_files\wxid_demo\cache") })
+        {
+            Assert(q.MoveToQuarantine(path, "test", "direct", out _, true) is null, "Direct bypass: " + path);
+            Assert(q.MoveBatchToQuarantine([path], "test", "batch").SucceededCount == 0, "Batch bypass");
+            Assert(q.TryAtomicQuarantineContentsOfDirectory(path, "test", "swap", 0, out _) is null, "Atomic bypass");
+        }
+        Assert(q.GetAllEntries().Count == 0 && (await new DuplicateFinderService(store).FindDuplicatesAsync(db, 1)).Count == 0,
+            "Protected data leaked into manifest or duplicates");
+        var mover = new JunctionMoverService(store, q, new TestVolumes().ForSandbox(store));
+        foreach (var source in new[] { db, At("parent") })
+        {
+            try { await mover.MoveWithJunctionAsync(source, At("target")); throw new Exception("Moved protected directory"); }
+            catch (InvalidOperationException ex) { Assert(ex.Message.Contains("保护"), "Unexpected mover guard error"); }
+        }
+        Assert(File.Exists(nested), "Nested database moved with its parent");
+        Assert(!Directory.Exists(At("target")) && store.LoadMovedJunctions().Count == 0, "Mover wrote before rejection");
+        store.SaveRules([ChatRule("chat-wechat-cache")]);
+        using var locked = File.Open(Temp("locked.tmp"), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        var row = (await cleaner.ScanRulesAsync([RuleCategory.ChatAppCache])).Single();
+        Assert(row.ItemCount == 5 && row.TotalBytes == 52 && row.MatchedPaths.Count == 2,
+            $"Unexpected safe candidates: {row.ItemCount} / {row.TotalBytes}");
+        using var inUse = File.Open(Temp("inuse.tmp"), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        File.AppendAllText(Temp("changed.tmp"), "changed");
+        var replaced = Temp("replace.tmp");
+        var stamp = File.GetLastWriteTimeUtc(replaced);
+        File.Move(replaced, At("old"));
+        Sample(replaced);
+        File.SetLastWriteTimeUtc(replaced, stamp);
+        Sample(Temp("new.tmp"));
+        File.WriteAllText(ini, At("after"));
+        var late = Sample(At(@"after\xwechat_files\wxid_late\cache\new"));
+        Directory.CreateDirectory(At(@"after\xwechat_files\wxid_late\db_storage"));
+        row.IsSelected = true;
+        var summary = await cleaner.CleanSelectedRulesAsync([row]);
+        Assert(summary.SucceededCount == 2 && summary.SkippedCount == 4 && !File.Exists(good) && !File.Exists(safeSibling),
+            $"Verified cleanup: {summary.SucceededCount} / {summary.SkippedCount} {string.Join(",", summary.Failures.Select(f => f.Reason))}");
+        Assert(summary.Failures.Count == 4 && summary.Failures.All(f => !string.IsNullOrWhiteSpace(f.Reason)) &&
+            summary.Failures.Select(f => f.Path).ToHashSet(StringComparer.OrdinalIgnoreCase)
+                .SetEquals(new[] { "new.tmp", "inuse.tmp", "changed.tmp", "replace.tmp" }.Select(Temp)),
+            "New, in-use, modified and replaced temporary files must have matching failure details");
+        Assert(kept.All(name => File.Exists(Temp(name))) && new[] { secret, hidden, external, late }.All(File.Exists)
+            && File.ReadAllBytes(secret).SequenceEqual(new byte[10]), "Changed or protected content moved");
+        var entries = q.GetAllEntries();
+        Assert(entries.Count == 2 && q.RestoreEntries(entries.Select(e => e.Id)).SucceededCount == 2 &&
+            File.Exists(good) && File.Exists(safeSibling) && q.GetAllEntries().Count == 0, "Verified restore failed");
+        var updated = (await cleaner.ScanRulesAsync([RuleCategory.ChatAppCache])).Single();
+        Assert(updated.ItemCount == 1 && updated.MatchedPaths.Single().StartsWith(At("after")), "Scan reused obsolete snapshot");
+        var lateTemp = Sample(At(@"after\xwechat_files\wxid_late\temp\new.tmp"));
+        var ignored = Sample(At(@"after\xwechat_files\wxid_late\temp\keep.pdf"));
+        var unchanged = (await cleaner.ScanRulesAsync([RuleCategory.ChatAppCache])).Single();
+        unchanged.IsSelected = true;
+        var normal = await cleaner.CleanSelectedRulesAsync([unchanged]);
+        Assert(normal.SucceededCount == 2 && normal.SkippedCount == 0 && normal.Failures.Count == 0 &&
+            File.Exists(ignored) && !File.Exists(lateTemp), "Files ignored during scan must not generate warnings");
+        Assert(q.RestoreEntries(q.GetAllEntries().Select(e => e.Id)).SucceededCount == 2, "Failed to restore cleanup samples");
+        var secondTemp = Sample(At(@"after\xwechat_files\wxid_late\temp\second.tmp"));
+        var orphaned = (await cleaner.ScanRulesAsync([RuleCategory.ChatAppCache])).Single();
+        orphaned.IsSelected = true;
+        Directory.Move(At(@"after\xwechat_files\wxid_late\db_storage"), At("missing-marker"));
+        var skipped = await cleaner.CleanSelectedRulesAsync([orphaned]);
+        Assert(skipped.SkippedCount == 3 && skipped.Failures.Count == 3 &&
+            skipped.Failures.All(f => f.Reason.Contains("归属")) &&
+            skipped.Failures.Select(f => f.Path).ToHashSet(StringComparer.OrdinalIgnoreCase)
+                .SetEquals([lateTemp, secondTemp, Path.GetDirectoryName(late)!]) &&
+            File.Exists(lateTemp) && File.Exists(secondTemp) && File.Exists(late) && q.GetAllEntries().Count == 0,
+            "An account without its marker was still cleaned");
+
+        var rollback = Sample(At(@"swap\cache.bin"));
+        using var manifestLock = File.Open(store.QuarantineManifestPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        var failedSwap = await cleaner.CleanSelectedRulesAsync([new RuleScanMatch
+        {
+            Rule = new CleanupRule { Name = "manifest lock" }, MatchedPaths = [At("swap")], IsSelected = true
+        }]);
+        Assert(failedSwap.SkippedCount == 1 && failedSwap.SucceededCount == 0 && q.GetAllEntries().Count == 0 &&
+            File.ReadAllBytes(rollback).SequenceEqual(new byte[10]), "Failed manifest update discarded the only copy");
+    }
+
+    private sealed class TestVolumes : IMoverVolumeProbe
+    {
+        internal Dictionary<string, MoverVolume> Volumes { get; } = new(StringComparer.OrdinalIgnoreCase);
+        internal bool SyntheticPaths { get; init; }
+        public IEnumerable<string> Roots() => Volumes.Keys;
+        public Guid? VolumeId(string root) => Volumes.GetValueOrDefault(root)?.Id;
+        public MoverVolume Probe(string root) => Volumes.TryGetValue(root, out var info)
+            ? info : throw new IOException("Probe failed");
+        public bool IsSafeDirectory(string path, bool allowMissing) =>
+            SyntheticPaths || PathGuard.HasSafeChain(path, allowMissing);
+
+        internal static MoverVolume Fixed(long free = 1L << 30, string format = "NTFS") =>
+            new(DriveType.Fixed, true, Guid.NewGuid(), format, free, StorageBus.Nvme, false, false);
+
+        internal MoverTargetPolicy ForSandbox(AppDataStore store)
+        {
+            var drive = Path.GetPathRoot(store.BaseDirectory)!;
+            Volumes[drive] = Fixed();
+            return new MoverTargetPolicy(store, this, drive);
+        }
+    }
+
+    private static async Task TestMoverPolicy(string sandbox)
+    {
+        // Non-owning placeholders exercise selection only. No device I/O or admin rights required.
+        using var volumeHandle = new SafeFileHandle(new IntPtr(1), ownsHandle: false);
+        using var diskHandle = new SafeFileHandle(new IntPtr(2), ownsHandle: false);
+        using var invalid = new SafeFileHandle(IntPtr.Zero, ownsHandle: false);
+        Assert(Win32Native.SelectStorageHandle(volumeHandle, invalid, 5) == volumeHandle &&
+            Win32Native.SelectStorageHandle(volumeHandle, diskHandle, 5) == diskHandle &&
+            Win32Native.SelectStorageHandle(volumeHandle, invalid, 2) is null &&
+            Win32Native.SelectStorageHandle(invalid, invalid, 5) is null,
+            "Only a denied physical disk open may fall back to a valid volume handle");
+        var store = new AppDataStore(Path.Combine(sandbox, "policy"));
+        var probe = new TestVolumes { SyntheticPaths = true };
+        var volumes = probe.Volumes;
+        var policy = new MoverTargetPolicy(store, probe, @"C:\");
+        volumes[@"C:\"] = TestVolumes.Fixed();
+        Assert(await policy.SuggestTargetAsync(null) is null, "Only system volume must leave target empty");
+        volumes[@"H:\"] = TestVolumes.Fixed(900, "exFAT");
+        volumes[@"G:\"] = TestVolumes.Fixed(500);
+        volumes[@"E:\"] = TestVolumes.Fixed(500);
+        volumes[@"F:\"] = TestVolumes.Fixed(400);
+        volumes[@"I:\"] = volumes[@"C:\"] with { FreeBytes = 5000 };
+        Assert(await policy.SuggestTargetAsync(null) == @"E:\DiskCat_Moved", "NTFS, free space and drive-letter tie breaker");
+        foreach (var partial in new[] { "C:", "\"C:\\folder\"", @"Z:\unavailable" })
+        {
+            Assert(await policy.SuggestTargetAsync(partial) == @"E:\DiskCat_Moved", "Unresolved source cleared a valid recommendation");
+            Assert(!(await policy.CheckTargetAsync(partial, @"E:\manual")).Allowed,
+                "A partial source must still be rejected before confirmation");
+        }
+        var rootCheck = await policy.CheckTargetAsync(null, @"E:\");
+        Assert(!rootCheck.Allowed && rootCheck.Reason.Contains("盘符根目录") && rootCheck.Reason.Contains(@"E:\DiskCat_Moved"),
+            "A drive root must prompt for a child directory on that drive");
+        Assert(await policy.SuggestTargetAsync(@"E:\app") == @"G:\DiskCat_Moved", "Source volume not excluded");
+        Assert(await policy.SuggestTargetAsync(@"G:\app") == @"E:\DiskCat_Moved", "Source change not reflected");
+        Assert((await policy.CheckTargetAsync(null, @"H:\中文 目录\")).Allowed, "Manual non-NTFS local drive should be valid");
+        volumes.Remove(@"F:\");
+        volumes.Remove(@"G:\");
+        volumes.Remove(@"E:\");
+        Assert(await policy.SuggestTargetAsync(null) == @"H:\DiskCat_Moved", "Non-NTFS fallback should remain available");
+        volumes.Remove(@"H:\");
+        var good = TestVolumes.Fixed();
+        foreach (var bad in new[]
+        {
+            good with { Ready = false }, good with { Type = DriveType.Network }, good with { Type = DriveType.Removable },
+            good with { Bus = StorageBus.Usb }, good with { Hotplug = true }, good with { Removable = true },
+            good with { Bus = StorageBus.Unknown }, good with { Id = null }, good with { Hotplug = null },
+            good with { FreeBytes = null }, good with { Removable = null }
+        })
+        {
+            volumes[@"E:\"] = bad;
+            var check = await policy.CheckTargetAsync(null, @"E:\manual");
+            Assert(!check.Allowed && check.Reason.Length > 0 && await policy.SuggestTargetAsync(null) is null,
+                "Rejected volume accepted manually or automatically: " + bad);
+        }
+        Assert((await policy.CheckTargetAsync(null, @"D:\absent")).Reason.Contains("无法确认是本地固定盘"),
+            "Probe failure needs a specific reason");
+        foreach (var path in new[] { @"\\host\share", @"\\?\C:\data", "C:", @"C:\..\data", @"C:\*", @"C:\db_storage",
+                     @"C:\Windows\System32", @"C:\.DiskCat_Quarantine", @"C:\%TEMP%", "C:\\bad\0dir", @"C:\Recovery\x" })
+            Assert(!(await policy.CheckTargetAsync(null, path)).Allowed, "Rejected input allowed: " + path);
+    }
+
+    private sealed class MoverProgress(Action<MoverProgressInfo> onReport) : IProgress<MoverProgressInfo>
+    {
+        public void Report(MoverProgressInfo value) => onReport(value);
+    }
+
+    private static async Task TestMoverVolumeChanges(string sandbox)
+    {
+        string At(string sub) => Path.Combine(sandbox, "guard19", sub);
+        var store = new AppDataStore(At("internal"));
+        var volumes = new TestVolumes();
+        var policy = volumes.ForSandbox(store);
+        var mover = new JunctionMoverService(store, new QuarantineService(store), policy);
+        var drive = Path.GetPathRoot(sandbox)!;
+        var original = volumes.Volumes[drive];
+        var src = At("source");
+        var data = Sample(At(@"source\keep"), 32);
+        var parent = At(@"new\parent");
+        var checkedTarget = await policy.CheckTargetAsync(src, parent);
+        Assert(checkedTarget.Allowed && checkedTarget.SameVolume && checkedTarget.VolumeId == original.Id &&
+            checkedTarget.NormalizedPath == parent && !Directory.Exists(At("new")), "Read-only same-volume preflight");
+
+        async Task Blocked(Func<Task> move, string message, bool preflight = true)
+        {
+            string? failure = null;
+            try { await move(); }
+            catch (Exception ex) when (ex is IOException or InvalidOperationException) { failure = ex.Message; }
+            Assert(failure?.Contains(message, StringComparison.Ordinal) == true, $"Expected {message}, got {failure}");
+            Assert(!Win32Native.IsReparsePoint(src) && File.ReadAllBytes(data).SequenceEqual(new byte[32]) &&
+                !File.Exists(store.JunctionsManifestPath) && !File.Exists(store.QuarantineManifestPath) &&
+                !Directory.EnumerateDirectories(At(""), "*.diskcat_moving_bak_*").Any(), "Unexpected source or manifest changes");
+            if (preflight) Assert(!Directory.Exists(At("new")), "Preflight wrote target directories");
+        }
+
+        Directory.CreateDirectory(At("external"));
+        Win32Native.CreateJunction(At("link"), At("external"));
+        await Blocked(() => mover.MoveWithJunctionAsync("C:", parent), "源目录");
+        await Blocked(() => mover.MoveWithJunctionAsync(src, At(@"link\new\child")), "联接点");
+        Assert(!Directory.Exists(At(@"external\new")), "Traversed target ancestor junction");
+        await Blocked(() => mover.MoveWithJunctionAsync(src, At(@"source\child")), "嵌套");
+        await Blocked(() => mover.MoveWithJunctionAsync(src, At("")), "嵌套");
+        await Blocked(() => mover.MoveWithJunctionAsync(src, At(@"internal\child")), "保护");
+        await Blocked(() => mover.MoveWithJunctionAsync(src, At(@"source\..\new")), "完整目标目录");
+        volumes.Volumes[drive] = original with { FreeBytes = null };
+        await Blocked(() => mover.MoveWithJunctionAsync(src, parent), "可用空间");
+        volumes.Volumes[drive] = original with { FreeBytes = 64L * 1024 * 1024 };
+        await Blocked(() => mover.MoveWithJunctionAsync(src, parent), "空间不足");
+        volumes.Volumes[drive] = original with { Bus = StorageBus.Usb };
+        await Blocked(() => mover.MoveWithJunctionAsync(src, parent), "外接");
+        volumes.Volumes[drive] = original with { Ready = false };
+        await Blocked(() => mover.MoveWithJunctionAsync(src, parent, checkedTarget.VolumeId), "未就绪");
+        volumes.Volumes[drive] = TestVolumes.Fixed();
+        await Blocked(() => mover.MoveWithJunctionAsync(src, parent, checkedTarget.VolumeId), "卷标识");
+        volumes.Volumes[drive] = original;
+        var sentinel = Path.Combine(parent, "source", "replacement");
+        var swappedBeforeWrite = new MoverProgress(p =>
+        {
+            if (p.StepIndex != 2) return;
+            volumes.Volumes[drive] = TestVolumes.Fixed();
+            File.WriteAllText(sentinel, "before");
+        });
+        await Blocked(() => mover.MoveWithJunctionAsync(src, parent, checkedTarget.VolumeId, swappedBeforeWrite), "已停止复制", false);
+        Assert(File.ReadAllText(sentinel) == "before" && !File.Exists(Path.Combine(parent, "source", "keep")),
+            "Copy proceeded after volume changed");
+        volumes.Volumes[drive] = original;
+        parent = At(@"next\parent");
+        sentinel = Path.Combine(parent, "source", "replacement");
+        var progress = new MoverProgress(p =>
+        {
+            if (p.StepIndex != 3) return;
+            Assert(File.Exists(Path.Combine(parent, "source", "keep")), "Expected a complete copy before change");
+            volumes.Volumes[drive] = TestVolumes.Fixed();
+            File.WriteAllText(sentinel, "untouched");
+        });
+        await Blocked(() => mover.MoveWithJunctionAsync(src, parent, checkedTarget.VolumeId, progress), "卷标识", false);
+        Assert(File.ReadAllText(sentinel) == "untouched", "Cleanup touched replacement volume");
+        volumes.Volumes[drive] = original;
+        parent = At("same-volume");
+        sentinel = Path.Combine(parent, "source", "replacement");
+        var replacedFolder = new MoverProgress(p =>
+        {
+            if (p.StepIndex != 3) return;
+            Directory.Move(Path.Combine(parent, "source"), At("previous-copy"));
+            Directory.CreateDirectory(Path.GetDirectoryName(sentinel)!);
+            File.WriteAllText(sentinel, "replacement folder");
+        });
+        await Blocked(() => mover.MoveWithJunctionAsync(src, parent, replacedFolder), "目标目录已变化", false);
+        Assert(File.ReadAllText(sentinel) == "replacement folder", "Cleanup touched a same-volume replacement");
+
+        var moved = await mover.MoveWithJunctionAsync(src, At("legacy-target"));
+        volumes.Volumes[drive] = original with { Bus = StorageBus.Usb, Hotplug = true };
+        Assert(!(await policy.CheckTargetAsync(null, moved.TargetPath)).Allowed && await policy.SuggestTargetAsync(null) is null,
+            "USB simulation should make the previously managed target ineligible");
+        var restored = await mover.MoveBackAsync(moved.Id);
+        Assert(restored.BackupArchived && !Win32Native.IsReparsePoint(src) && File.ReadAllBytes(data).SequenceEqual(new byte[32])
+            && !Directory.Exists(moved.TargetPath) && store.LoadMovedJunctions().Count == 0,
+            "Restoring a legacy USB target must remain possible even though new moves are blocked");
     }
 }

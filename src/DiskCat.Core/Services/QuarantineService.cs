@@ -52,8 +52,16 @@ public sealed class QuarantineService
         string reason,
         long? precomputedSizeBytes,
         out string? errorMessage)
+        => TryAtomicQuarantineContentsOfDirectory(directoryPath, sourceModule, reason, precomputedSizeBytes,
+            null, default, out _, out errorMessage);
+
+    internal QuarantineEntry? TryAtomicQuarantineContentsOfDirectory(
+        string directoryPath, string sourceModule, string reason, long? precomputedSizeBytes,
+        Func<string, bool>? excluded, CancellationToken ct, out bool allowFallback, out string? errorMessage)
     {
+        allowFallback = true;
         errorMessage = null;
+        if (directoryPath != Environment.ExpandEnvironmentVariables(directoryPath)) return null;
         var normDir = PathGuard.Normalize(directoryPath);
 
         if (PathGuard.IsHardProtected(normDir, out var protectReason))
@@ -61,12 +69,6 @@ public sealed class QuarantineService
             errorMessage = $"安全护栏拦截: {protectReason}";
             return null;
         }
-
-        if (PathGuard.IsQuarantineOrInternalPath(normDir, _store.BaseDirectory) || Win32Native.IsReparsePoint(normDir))
-            return null;
-
-        if (!Directory.Exists(normDir))
-            return null;
 
         // Never swap-and-recreate Windows system folders or %TEMP% root (preserves OS-managed ACLs)
         var winDir = PathGuard.Normalize(Environment.GetFolderPath(Environment.SpecialFolder.Windows));
@@ -77,12 +79,17 @@ public sealed class QuarantineService
             return null;
         }
 
+        if (PathGuard.FindUnsafeEntry(normDir, _store.BaseDirectory, ct, excluded) is not null || !Directory.Exists(normDir))
+            return null;
+
         var volumeRoot = Path.GetPathRoot(normDir) ?? "C:\\";
         var vaultRoot = ResolveVaultRootForVolume(volumeRoot);
         if (!string.Equals(Path.GetPathRoot(normDir), Path.GetPathRoot(vaultRoot), StringComparison.OrdinalIgnoreCase))
             return null;
 
         string? itemFolder = null;
+        string? unregisteredCopy = null;
+        (uint Volume, ulong Index)? placeholder = null;
         try
         {
             long sizeBytes = precomputedSizeBytes ?? CalculateDirectorySizeSafe(normDir);
@@ -95,15 +102,11 @@ public sealed class QuarantineService
             var destPath = Path.Combine(itemFolder, leafName);
 
             Directory.Move(normDir, destPath);
-            try
-            {
-                Directory.CreateDirectory(normDir);
-            }
-            catch
-            {
-                try { Directory.Move(destPath, normDir); } catch { }
-                throw;
-            }
+            // After the rename a failure is transactional. Do not retry the same data as a loose batch.
+            allowFallback = false;
+            unregisteredCopy = destPath;
+            Win32Native.CreateNewDirectory(normDir);
+            placeholder = Win32Native.DirectoryIdentity(normDir);
 
             var entry = new QuarantineEntry
             {
@@ -121,6 +124,7 @@ public sealed class QuarantineService
             };
 
             _store.UpdateQuarantineEntries(entries => entries.Add(entry));
+            unregisteredCopy = null;
 
             _store.AppendAuditLog(new AuditLogEntry
             {
@@ -136,9 +140,25 @@ public sealed class QuarantineService
         }
         catch (Exception ex)
         {
-            if (!string.IsNullOrEmpty(itemFolder))
-                TryCleanupFolderNoThrow(itemFolder);
+            // A failed manifest write must never cause recursive cleanup of the only copy.
             errorMessage = ex.Message;
+            if (unregisteredCopy is not null)
+            {
+                try
+                {
+                    if (placeholder.HasValue && PathGuard.HasSafeChain(normDir) && Win32Native.DirectoryIdentity(normDir) == placeholder)
+                        Directory.Delete(normDir, recursive: false);
+                    Directory.Move(unregisteredCopy, normDir);
+                }
+                catch
+                {
+                    errorMessage += $"，原内容已保留在 {unregisteredCopy}";
+                }
+            }
+            if (itemFolder is not null)
+            {
+                try { Directory.Delete(itemFolder, recursive: false); } catch { }
+            }
             return null;
         }
     }
@@ -154,32 +174,36 @@ public sealed class QuarantineService
         Dictionary<string, string>? sharedBatchFolders = null,
         List<QuarantineEntry>? deferredEntries = null,
         List<AuditLogEntry>? deferredAudits = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        TempFileStamp? verifiedTemp = null)
     {
         errorMessage = null;
+        if (sourcePath != Environment.ExpandEnvironmentVariables(sourcePath))
+        {
+            errorMessage = "安全护栏拦截：隔离路径不能二次展开环境变量";
+            return null;
+        }
         var normSource = PathGuard.Normalize(sourcePath);
 
-        if (!bypassNonSystemChecks && PathGuard.IsHardProtected(normSource, out var protectReason))
+        if (PathGuard.IsHardProtected(normSource, out var protectReason))
         {
             errorMessage = $"安全护栏拦截: {protectReason}";
             return null;
         }
 
-        if (!bypassNonSystemChecks && PathGuard.IsProtectedCacheRootSelf(normSource, out var cacheRootReason))
+        if (PathGuard.IsProtectedCacheRootSelf(normSource, out var cacheRootReason))
         {
             errorMessage = $"安全护栏拦截: {cacheRootReason}";
             return null;
         }
 
-        if (PathGuard.IsQuarantineOrInternalPath(normSource, _store.BaseDirectory))
+        // The legacy bypass flag cannot override data protection, including in a mover backup.
+        if (verifiedTemp is null
+            ? PathGuard.FindUnsafeEntry(normSource, _store.BaseDirectory, ct) is not null
+            : !PathGuard.IsWeChatTemp(normSource) || PathGuard.IsProtectedChatData(normSource) ||
+              PathGuard.IsPrivatePath(normSource, _store.BaseDirectory) || !PathGuard.HasSafeChain(normSource, directory: false))
         {
-            errorMessage = "该路径已在隔离区或内部目录中";
-            return null;
-        }
-
-        if (Win32Native.IsReparsePoint(normSource))
-        {
-            errorMessage = "跳过软链接/联接点（避免误影响目标目录）";
+            errorMessage = "安全护栏拦截：包含受保护数据、链接或无法读取的路径";
             return null;
         }
 
@@ -231,7 +255,16 @@ public sealed class QuarantineService
             long sizeBytes;
             string? partialDeleteWarning = null;
 
-            if (sameVolume)
+            if (verifiedTemp is { } stamp)
+            {
+                if (!sameVolume || isDir) throw new IOException("无法在同卷安全隔离临时文件");
+                if (ownsItemFolder) Directory.CreateDirectory(itemFolder);
+                if (Win32Native.CheckChatTemp(normSource, stamp, destPath) is null)
+                    throw new IOException("临时文件已变化、被占用或无法确认归属");
+                preserveVaultBackup = true;
+                sizeBytes = stamp.Size;
+            }
+            else if (sameVolume)
             {
                 sizeBytes = precomputedSizeBytes ?? (isDir
                     ? CalculateDirectorySizeSafe(normSource)
@@ -445,6 +478,12 @@ public sealed class QuarantineService
         IProgress<string>? progress = null,
         CancellationToken ct = default)
     {
+        return MoveBatchCore(paths, sourceModule, reason, progress, ct, null);
+    }
+
+    internal OperationSummary MoveBatchCore(IEnumerable<string> paths, string sourceModule, string reason,
+        IProgress<string>? progress, CancellationToken ct, Dictionary<string, TempFileStamp>? verifiedFiles)
+    {
         var pathList = paths as IList<string> ?? paths.ToList();
         var summary = new OperationSummary();
         if (pathList.Count == 0) return summary;
@@ -510,7 +549,8 @@ public sealed class QuarantineService
                         sharedBatchFolders: sharedBatchFolders,
                         deferredEntries: pendingEntries,
                         deferredAudits: pendingAudits,
-                        ct: ct);
+                        ct: ct,
+                        verifiedTemp: verifiedFiles is not null && verifiedFiles.TryGetValue(path, out var stamp) ? stamp : null);
                 }
                 catch (OperationCanceledException)
                 {
