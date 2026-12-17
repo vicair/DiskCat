@@ -203,6 +203,18 @@ public sealed class RuleCleanerService
                 }
 
                 var match = activeMatches[mi];
+                void SkipRoot(string root, string reason)
+                {
+                    if (match.VerifiedTempFiles.TryGetValue(root, out var files))
+                    {
+                        foreach (var file in files.Keys) Skip(file, reason);
+                    }
+                    else
+                    {
+                        Skip(root, reason, match.PathItemCounts.GetValueOrDefault(root, 1));
+                    }
+                }
+
                 var moduleName = match.Rule.Category is RuleCategory.DevPackages or RuleCategory.AiAndIde or RuleCategory.DockerWsl
                     ? "DevAndAiCleaner"
                     : "JunkCleaner";
@@ -226,14 +238,14 @@ public sealed class RuleCleanerService
                     var root = match.MatchedPaths[ri];
                     if (match.DerivedChatPaths.Contains(root) && !ChatCachePathResolver.CanClean(root, _store.BaseDirectory))
                     {
-                        Skip(root, "缓存目录或账号标记已变化，无法确认归属。", match.PathItemCounts.GetValueOrDefault(root, 1));
+                        SkipRoot(root, "缓存目录或账号标记已变化，无法确认归属。");
                         continue;
                     }
                     if (match.VerifiedTempFiles.TryGetValue(root, out var scanned))
                     {
                         if (!PathGuard.HasSafeChain(root) || IsPathExcludedOrProtected(root, match.Rule, allowTemp: true))
                         {
-                            Skip(root, "微信临时目录路径失效或已被安全规则排除。", scanned.Count);
+                            SkipRoot(root, "微信临时目录路径失效或已被安全规则排除。");
                             continue;
                         }
                         try
@@ -259,7 +271,7 @@ public sealed class RuleCleanerService
                         }
                         catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
                         {
-                            Skip(root, $"无法枚举微信临时目录，已保留原文件。{ex.Message}", scanned.Count);
+                            SkipRoot(root, $"无法枚举微信临时目录，已保留原文件。{ex.Message}");
                         }
                         continue;
                     }

@@ -1645,13 +1645,16 @@ internal static class Program
         Assert(normal.SucceededCount == 2 && normal.SkippedCount == 0 && normal.Failures.Count == 0 &&
             File.Exists(ignored) && !File.Exists(lateTemp), "Files ignored during scan must not generate warnings");
         Assert(q.RestoreEntries(q.GetAllEntries().Select(e => e.Id)).SucceededCount == 2, "Failed to restore cleanup samples");
+        var secondTemp = Sample(At(@"after\xwechat_files\wxid_late\temp\second.tmp"));
         var orphaned = (await cleaner.ScanRulesAsync([RuleCategory.ChatAppCache])).Single();
         orphaned.IsSelected = true;
         Directory.Move(At(@"after\xwechat_files\wxid_late\db_storage"), At("missing-marker"));
         var skipped = await cleaner.CleanSelectedRulesAsync([orphaned]);
-        Assert(skipped.SkippedCount == 2 && skipped.Failures.Count == 2 &&
-            skipped.Failures.All(f => orphaned.MatchedPaths.Contains(f.Path) && f.Reason.Contains("归属")) &&
-            File.Exists(lateTemp) && File.Exists(late) && q.GetAllEntries().Count == 0,
+        Assert(skipped.SkippedCount == 3 && skipped.Failures.Count == 3 &&
+            skipped.Failures.All(f => f.Reason.Contains("归属")) &&
+            skipped.Failures.Select(f => f.Path).ToHashSet(StringComparer.OrdinalIgnoreCase)
+                .SetEquals([lateTemp, secondTemp, Path.GetDirectoryName(late)!]) &&
+            File.Exists(lateTemp) && File.Exists(secondTemp) && File.Exists(late) && q.GetAllEntries().Count == 0,
             "An account without its marker was still cleaned");
 
         var rollback = Sample(At(@"swap\cache.bin"));
